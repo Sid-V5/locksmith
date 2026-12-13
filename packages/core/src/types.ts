@@ -107,7 +107,10 @@ export interface Finding {
   fkTargetTable?: string;
   fkTargetColumn?: string;
   indexColumns?: string;
+  indexMethod?: string;
+  indexWhere?: string;
   indexUnique?: boolean;
+  wasNotNull?: boolean;
   lineStart: number;
   lineEnd: number;
   sqlSnippet: string;
@@ -197,6 +200,9 @@ export interface AuditReport {
   sourceName: string;
   verdict: Verdict;
   safetyScore: number;
+  postRewriteVerdict: Verdict;
+  postRewriteSafetyScore: number;
+  postRewriteHighestLock: LockLevel;
   highestLock: LockLevel;
   statementCount: number;
   hasTransactionBlock: boolean;

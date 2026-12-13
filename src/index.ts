@@ -3,7 +3,6 @@ import Resolver from '@forge/resolver';
 import {
   analyzeMigration,
   BUILTIN_SAMPLES,
-  extractSafeGithubRawSqlUrls,
   extractSqlFromText,
   extractTextFromAdf,
   renderAuditMarkdown,
@@ -180,14 +179,13 @@ async function readIssueSqlAttachments(issueKey: string): Promise<{
   }
 
   const fromBody = extractSqlFromText(`${descriptionText}\n\n${commentsText}`);
-  const githubUrls = extractSafeGithubRawSqlUrls(`${descriptionText}\n\n${commentsText}`);
 
   return {
     projectKey,
     summary,
     migrationSql: (attMigration || fromBody.migrationSql).trim(),
     schemaSql: (attSchema || fromBody.schemaSql || '').trim() || undefined,
-    sourceName: attName || (fromBody.migrationSql ? `${issueKey}-description.sql` : githubUrls[0] || 'migration.sql'),
+    sourceName: attName || (fromBody.migrationSql ? `${issueKey}-description.sql` : 'migration.sql'),
     attachmentNames,
   };
 }
@@ -361,6 +359,22 @@ resolver.define('createExpandContractSubtasks', async ({ payload, context }: For
     return { ok: false, error: 'Missing Jira issue context.' };
   }
 
+  // Idempotency guard: avoid creating duplicate sub-tasks if already created for this exact SQL
+  const existingBefore = await loadIssueProperty(issueKey).catch(() => null);
+  if (
+    existingBefore &&
+    existingBefore.createdSubtasks &&
+    existingBefore.createdSubtasks.length >= 3 &&
+    existingBefore.migrationSql.trim() === migrationSql.trim()
+  ) {
+    return {
+      ok: true,
+      alreadyExisted: true,
+      createdSubtasks: existingBefore.createdSubtasks,
+      savedState: existingBefore,
+    };
+  }
+
   const report = analyzeMigration(migrationSql, { pgVersion, schemaSql, sourceName });
 
   // Discover sub-task issue type dynamically
@@ -475,6 +489,22 @@ resolver.define('applyDecisionAction', async ({ payload, context }: ForgeResolve
 
   if (!issueKey) {
     return { ok: false, error: 'Missing Jira issue context.' };
+  }
+
+  // Idempotency guard: avoid creating duplicate sub-tasks if already created for this exact SQL
+  const existingBefore = await loadIssueProperty(issueKey).catch(() => null);
+  if (
+    existingBefore &&
+    existingBefore.createdSubtasks &&
+    existingBefore.createdSubtasks.length >= 3 &&
+    existingBefore.migrationSql.trim() === migrationSql.trim()
+  ) {
+    return {
+      ok: true,
+      alreadyExisted: true,
+      createdSubtasks: existingBefore.createdSubtasks,
+      savedState: existingBefore,
+    };
   }
 
   const report = analyzeMigration(migrationSql, { pgVersion, schemaSql, sourceName });

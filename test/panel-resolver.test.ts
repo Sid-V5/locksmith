@@ -62,6 +62,8 @@ describe('Jira Issue Panel Resolver (Zero-Rovo Fallback & Live Sync)', () => {
   it('creates 3 sequenced Jira sub-tasks via Option A and saves keys', async () => {
     requestJiraMock.mockReset();
     requestJiraMock
+      // initial idempotency check GET property -> 404
+      .mockResolvedValueOnce({ ok: false, status: 404 })
       // createmeta
       .mockResolvedValueOnce({
         ok: true,
@@ -95,6 +97,41 @@ describe('Jira Issue Panel Resolver (Zero-Rovo Fallback & Live Sync)', () => {
 
     expect(res.ok).toBe(true);
     expect(res.createdSubtasks?.map((s) => s.key)).toEqual(['ENG-11', 'ENG-12', 'ENG-13']);
+  });
+
+  it('prevents duplicate sub-task creation when Option A is invoked twice for the same migration', async () => {
+    requestJiraMock.mockReset();
+    requestJiraMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        value: {
+          issueKey: 'ENG-10',
+          migrationSql: SAMPLE_PRODUCTION_OUTAGE.migrationSql,
+          createdSubtasks: [
+            { key: 'ENG-11', summary: 'Phase 1' },
+            { key: 'ENG-12', summary: 'Phase 2' },
+            { key: 'ENG-13', summary: 'Phase 3' },
+          ],
+        },
+      }),
+    });
+
+    const res = (await resolverHandlers.createExpandContractSubtasks({
+      payload: {
+        migrationSql: SAMPLE_PRODUCTION_OUTAGE.migrationSql,
+        pgVersion: 16,
+      },
+      context: {
+        cloudId: 'cloud-1',
+        extension: { issue: { key: 'ENG-10' }, project: { key: 'ENG' } },
+      },
+    })) as { ok: boolean; alreadyExisted?: boolean; createdSubtasks?: { key: string }[] };
+
+    expect(res.ok).toBe(true);
+    expect(res.alreadyExisted).toBe(true);
+    expect(res.createdSubtasks?.map((s) => s.key)).toEqual(['ENG-11', 'ENG-12', 'ENG-13']);
+    // Only 1 GET property call, ZERO POST /issue calls!
+    expect(requestJiraMock).toHaveBeenCalledTimes(1);
   });
 
   it('logs Option B guardrail comment and Option C accountable DBA waiver', async () => {

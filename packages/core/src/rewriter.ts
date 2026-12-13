@@ -23,6 +23,19 @@ function primaryKeyFor(catalog: SchemaCatalog, table: string | null): string {
   return catalog.tables[table]?.primaryKey ?? 'id';
 }
 
+function defaultFallbackForType(dataType: string | undefined): string {
+  const t = (dataType ?? '').toLowerCase();
+  if (/^(smallint|int2|int|int4|integer|bigint|int8|numeric|decimal|real|double|float)/.test(t)) {
+    return '0';
+  }
+  if (/^bool/.test(t)) return 'FALSE';
+  if (/^uuid/.test(t)) return 'gen_random_uuid()';
+  if (/^timestamp/.test(t)) return 'now()';
+  if (/^date$/.test(t)) return 'CURRENT_DATE';
+  if (/^jsonb?/.test(t)) return "'{}'";
+  return "''";
+}
+
 function buildBackfillLoop(
   table: string,
   pk: string,
@@ -89,9 +102,16 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
         const col = f.columnName ?? 'col';
         const shadow = `${col}_v2`;
         const targetType = f.newDataType ?? 'bigint';
+        const chkShadow = `chk_${tbl}_${shadow}_not_null`;
         expandTxLines.push(
           `-- [${f.id}] Avoid full-table rewrite on ${tbl}.${col} -> ${targetType}`,
           `ALTER TABLE ${tbl} ADD COLUMN IF NOT EXISTS ${shadow} ${targetType};`,
+          ...(f.wasNotNull
+            ? [
+                `-- Preserve original NOT NULL constraint without full-table scan`,
+                `ALTER TABLE ${tbl} ADD CONSTRAINT ${chkShadow} CHECK (${shadow} IS NOT NULL) NOT VALID;`,
+              ]
+            : []),
           '',
         );
         backfillBlocks.push(
@@ -102,11 +122,18 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
             `${shadow} IS NULL AND ${col} IS NOT NULL`,
             `[${f.id}] Backfill ${tbl}.${shadow} from ${col} in 5,000-row keyset batches`,
           ),
+          `-- Verify backfill complete before Phase 3: SELECT COUNT(*) AS remaining_nulls FROM ${tbl} WHERE ${shadow} IS NULL AND ${col} IS NOT NULL;`,
           '',
         );
         contractTxLines.push(
           `-- [${f.id}] Cut over ${tbl}.${shadow} after application reads/writes ${shadow}`,
-          `-- Verify zero remaining NULLs: SELECT COUNT(*) FROM ${tbl} WHERE ${shadow} IS NULL AND ${col} IS NOT NULL;`,
+          ...(f.wasNotNull
+            ? [
+                `ALTER TABLE ${tbl} VALIDATE CONSTRAINT ${chkShadow};`,
+                `ALTER TABLE ${tbl} ALTER COLUMN ${shadow} SET NOT NULL;`,
+                `ALTER TABLE ${tbl} DROP CONSTRAINT IF EXISTS ${chkShadow};`,
+              ]
+            : []),
           `ALTER TABLE ${tbl} DROP COLUMN IF EXISTS ${col};`,
           `ALTER TABLE ${tbl} RENAME COLUMN ${shadow} TO ${col};`,
           '',
@@ -189,6 +216,8 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
       case 'PG_LOCK_SET_NOT_NULL_SCAN': {
         const col = f.columnName ?? 'col';
         const chkName = `chk_${tbl}_${col}_not_null`;
+        const colType = catalog.tables[tbl]?.columns[col]?.dataType;
+        const fallbackLiteral = defaultFallbackForType(colType);
         expandTxLines.push(
           `-- [${f.id}] Add NOT VALID check constraint (metadata-only, skips table scan)`,
           `ALTER TABLE ${tbl} ADD CONSTRAINT ${chkName} CHECK (${col} IS NOT NULL) NOT VALID;`,
@@ -198,9 +227,9 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
           buildBackfillLoop(
             tbl,
             pk,
-            `${col} = COALESCE(${col}, '')`,
+            `${col} = COALESCE(${col}, ${fallbackLiteral})`,
             `${col} IS NULL`,
-            `[${f.id}] Ensure zero NULL rows remain in ${tbl}.${col} (adjust fallback value for column type)`,
+            `[${f.id}] Ensure zero NULL rows remain in ${tbl}.${col}${colType ? ` (${colType})` : ''}`,
           ),
           '',
         );
@@ -259,10 +288,12 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
       case 'PG_LOCK_CONCURRENT_IN_TX': {
         if (f.indexName && f.tableName) {
           const uniq = f.indexUnique ? 'UNIQUE ' : '';
+          const usingClause = f.indexMethod ? ` USING ${f.indexMethod}` : '';
           const cols = f.indexColumns || 'id';
+          const whereClause = f.indexWhere ? ` WHERE ${f.indexWhere}` : '';
           expandNonTxLines.push(
             `-- [${f.id}] Non-transactional online index build (SHARE UPDATE EXCLUSIVE, zero write blocking)`,
-            `CREATE ${uniq}INDEX CONCURRENTLY IF NOT EXISTS ${f.indexName} ON ${tbl} (${cols});`,
+            `CREATE ${uniq}INDEX CONCURRENTLY IF NOT EXISTS ${f.indexName} ON ${tbl}${usingClause} (${cols})${whereClause};`,
           );
           hasExpandWork = true;
         }

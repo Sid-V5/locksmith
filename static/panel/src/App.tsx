@@ -75,7 +75,7 @@ export const App: React.FC = () => {
 
   const [graphMode, setGraphMode] = useState<'before' | 'after'>('before');
   const [activeTab, setActiveTab] = useState<'findings' | 'phases' | 'input'>('findings');
-  const [activePhase, setActivePhase] = useState<0 | 1 | 2>(0);
+  const [activePhase, setActivePhase] = useState<'0' | '1' | '2' | 'B' | 'C'>('0');
   const [busy, setBusy] = useState<boolean>(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<{ tone: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -224,6 +224,7 @@ export const App: React.FC = () => {
       if (inForge) {
         const res = await invokeForge<{
           ok: boolean;
+          alreadyExisted?: boolean;
           createdSubtasks?: { key: string; summary: string }[];
           error?: string;
         }>('createExpandContractSubtasks', {
@@ -237,7 +238,9 @@ export const App: React.FC = () => {
           setGraphMode('after');
           setStatusMessage({
             tone: 'success',
-            text: `Created ${res.createdSubtasks.length} sequenced Expand-Contract Jira sub-tasks: ${res.createdSubtasks.map((s) => s.key).join(', ')}.`,
+            text: res.alreadyExisted
+              ? `3 Expand-Contract sub-tasks already exist for this migration: ${res.createdSubtasks.map((s) => s.key).join(', ')}.`
+              : `Created ${res.createdSubtasks.length} sequenced Expand-Contract Jira sub-tasks: ${res.createdSubtasks.map((s) => s.key).join(', ')}.`,
           });
           return;
         }
@@ -309,7 +312,46 @@ export const App: React.FC = () => {
     }
   };
 
-  const currentPhase = report.plan.phases[activePhase];
+  const activeArtifact =
+    activePhase === 'B'
+      ? {
+          filename: 'guarded_migration.sql',
+          title: 'Option B: Maintenance Timeout Guardrails',
+          deployOrderNote: 'Aborts DDL cleanly after 2s instead of amplifying into a connection-pool outage.',
+          badgeText: 'lock_timeout=2s | statement_timeout=30s',
+          sql: report.plan.guardedWrapperSql,
+        }
+      : activePhase === 'C'
+        ? {
+            filename: 'dba_waiver.txt',
+            title: 'Option C: Accountable DBA Maintenance-Window Waiver',
+            deployOrderNote: 'Recorded on this Jira ticket with approving Atlassian accountId and timestamp.',
+            badgeText: 'Audit Trail Record',
+            sql: report.plan.waiverTemplate,
+          }
+        : (() => {
+            const p = report.plan.phases[Number(activePhase) as 0 | 1 | 2];
+            return {
+              filename: p.filename,
+              title: p.title,
+              deployOrderNote: p.deployOrderNote,
+              badgeText: `${p.lockLevel} | ${p.runInTransaction ? 'Transactional' : 'No-Tx Required'}`,
+              sql: p.sql,
+            };
+          })();
+
+  const displayedVerdict =
+    graphMode === 'after' && report.plan.applicable
+      ? report.postRewriteVerdict
+      : report.verdict;
+  const displayedScore =
+    graphMode === 'after' && report.plan.applicable
+      ? report.postRewriteSafetyScore
+      : report.safetyScore;
+  const displayedLock =
+    graphMode === 'after' && report.plan.applicable
+      ? report.postRewriteHighestLock
+      : report.highestLock;
 
   return (
     <div
@@ -354,22 +396,24 @@ export const App: React.FC = () => {
         </div>
         <div className="ls-header-meta">
           {a2aSynced && <span className="ls-pill ls-pill-blue">Synced with @LockSmith A2A</span>}
-          <span className={verdictPillClass(report.verdict)} data-testid="verdict-badge">
-            {report.verdict}
+          <span className={verdictPillClass(displayedVerdict)} data-testid="verdict-badge">
+            {displayedVerdict}
           </span>
           <span className="ls-pill ls-pill-neutral" data-testid="score-badge">
-            Score {report.safetyScore}/100
+            {graphMode === 'after' && report.plan.applicable
+              ? `Score ${report.safetyScore} -> ${displayedScore}/100`
+              : `Score ${displayedScore}/100`}
           </span>
           <span
             className={
-              report.highestLock === 'ACCESS EXCLUSIVE'
+              displayedLock === 'ACCESS EXCLUSIVE'
                 ? 'ls-pill ls-pill-crimson'
-                : report.highestLock === 'SHARE' || report.highestLock === 'SHARE ROW EXCLUSIVE'
+                : displayedLock === 'SHARE' || displayedLock === 'SHARE ROW EXCLUSIVE'
                   ? 'ls-pill ls-pill-amber'
                   : 'ls-pill ls-pill-green'
             }
           >
-            {report.highestLock}
+            {displayedLock}
           </span>
         </div>
       </header>
@@ -602,34 +646,50 @@ export const App: React.FC = () => {
                       key={p.filename}
                       type="button"
                       className="ls-seg-btn"
-                      aria-pressed={activePhase === idx}
-                      onClick={() => setActivePhase(idx as 0 | 1 | 2)}
+                      aria-pressed={activePhase === String(idx)}
+                      onClick={() => setActivePhase(String(idx) as '0' | '1' | '2')}
                       data-testid={`phase-btn-${idx + 1}`}
                     >
                       {p.filename}
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    className="ls-seg-btn"
+                    aria-pressed={activePhase === 'B'}
+                    onClick={() => setActivePhase('B')}
+                    data-testid="phase-btn-b"
+                  >
+                    Option B Wrapper
+                  </button>
+                  <button
+                    type="button"
+                    className="ls-seg-btn"
+                    aria-pressed={activePhase === 'C'}
+                    onClick={() => setActivePhase('C')}
+                    data-testid="phase-btn-c"
+                  >
+                    Option C Waiver
+                  </button>
                 </div>
                 <button
                   type="button"
                   className="ls-btn"
-                  onClick={() => void handleCopySql(currentPhase.sql)}
+                  onClick={() => void handleCopySql(activeArtifact.sql)}
                 >
-                  {copiedPhase ? 'Copied' : `Copy ${currentPhase.filename}`}
+                  {copiedPhase ? 'Copied' : `Copy ${activeArtifact.filename}`}
                 </button>
               </div>
 
               <div className="ls-phase-meta">
                 <span>
-                  <strong>{currentPhase.title}:</strong> {currentPhase.deployOrderNote}
+                  <strong>{activeArtifact.title}:</strong> {activeArtifact.deployOrderNote}
                 </span>
-                <span className="ls-pill ls-pill-green">
-                  {currentPhase.lockLevel} | {currentPhase.runInTransaction ? 'Transactional' : 'No-Tx Required'}
-                </span>
+                <span className="ls-pill ls-pill-green">{activeArtifact.badgeText}</span>
               </div>
 
               <pre className="ls-sql-pre" data-testid="phase-sql-output">
-                <code>{currentPhase.sql}</code>
+                <code>{activeArtifact.sql}</code>
               </pre>
 
               <div className="ls-gate-bar">

@@ -212,6 +212,7 @@ function containsDynamicOrDdlInBody(body: string): boolean {
 export function analyzeMigration(
   migrationSql: string,
   options: AuditOptions = {},
+  internalPass = false,
 ): AuditReport {
   const pgVersion: PgVersion = options.pgVersion ?? 16;
   const sourceName = options.sourceName ?? 'migration.sql';
@@ -391,15 +392,30 @@ export function analyzeMigration(
         cursor++;
       }
       const onIdx = tokens.findIndex((t, i) => i >= cursor && t.upper === 'ON');
-      const tableRef = onIdx !== -1 ? readQualifiedName(tokens, onIdx + 1) : null;
+      let tablePos = onIdx !== -1 ? onIdx + 1 : -1;
+      if (tablePos !== -1 && tokens[tablePos]?.upper === 'ONLY') {
+        tablePos++;
+      }
+      const tableRef = tablePos !== -1 ? readQualifiedName(tokens, tablePos) : null;
       const tableName = tableRef?.fullName ?? 'unknown_table';
 
       let indexCols = '';
+      let indexMethod: string | undefined;
+      let indexWhere: string | undefined;
       if (tableRef) {
-        const parenOpen = tokens.findIndex((t, i) => i >= tableRef.nextIndex && t.value === '(');
+        let afterTable = tableRef.nextIndex;
+        if (tokens[afterTable]?.upper === 'USING' && tokens[afterTable + 1]) {
+          indexMethod = tokens[afterTable + 1].value.toLowerCase();
+          afterTable += 2;
+        }
+        const parenOpen = tokens.findIndex((t, i) => i >= afterTable && t.value === '(');
         if (parenOpen !== -1) {
           const parenClose = findMatchingParen(tokens, parenOpen);
           indexCols = tokensToSql(tokens.slice(parenOpen + 1, parenClose));
+          const whereIdx = tokens.findIndex((t, i) => i > parenClose && t.upper === 'WHERE');
+          if (whereIdx !== -1) {
+            indexWhere = tokensToSql(tokens.slice(whereIdx + 1));
+          }
         }
       }
 
@@ -413,6 +429,8 @@ export function analyzeMigration(
           secondaryTables: [],
           indexName: indexName || `idx_${tableName}_new`,
           indexColumns: indexCols,
+          indexMethod,
+          indexWhere,
           indexUnique: isUnique,
           lineStart: stmt.lineStart,
           lineEnd: stmt.lineEnd,
@@ -438,6 +456,8 @@ export function analyzeMigration(
           secondaryTables: [],
           indexName: indexName || `idx_${tableName}_${indexCols.replace(/[^a-z0-9_]/gi, '_') || 'col'}`,
           indexColumns: indexCols || 'id',
+          indexMethod,
+          indexWhere,
           indexUnique: isUnique,
           lineStart: stmt.lineStart,
           lineEnd: stmt.lineEnd,
@@ -931,6 +951,7 @@ export function analyzeMigration(
                 columnName: colName,
                 oldDataType: oldType,
                 newDataType: newType,
+                wasNotNull: tableMeta?.columns[colName]?.nullable === false,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
@@ -1219,6 +1240,14 @@ export function analyzeMigration(
               tIdx++;
             }
             const colType = tokensToSql(typeTokens) || 'text';
+            const colTypeLower = colType.toLowerCase();
+            const isSerialType =
+              colTypeLower === 'serial' ||
+              colTypeLower === 'bigserial' ||
+              colTypeLower === 'smallserial' ||
+              colTypeLower === 'serial4' ||
+              colTypeLower === 'serial8' ||
+              colTypeLower === 'serial2';
             const colRest = rest.slice(tIdx);
 
             const hasNotNull = colRest.some(
@@ -1227,12 +1256,48 @@ export function analyzeMigration(
             const hasGeneratedStored =
               colRest.some((t) => t.upper === 'GENERATED') &&
               colRest.some((t) => t.upper === 'STORED');
+            const hasGeneratedIdentity =
+              colRest.some((t) => t.upper === 'GENERATED') &&
+              colRest.some((t) => t.upper === 'IDENTITY');
             const defaultIdx = colRest.findIndex((t) => t.upper === 'DEFAULT');
             const hasUnique = colRest.some((t) => t.upper === 'UNIQUE');
             const refIdx = colRest.findIndex((t) => t.upper === 'REFERENCES');
 
             let defaultExpr = '';
             let isVolatile = false;
+            if (isSerialType || hasGeneratedIdentity) {
+              const baseInt =
+                colTypeLower === 'bigserial' || colTypeLower === 'serial8'
+                  ? 'BIGINT'
+                  : colTypeLower === 'smallserial' || colTypeLower === 'serial2'
+                    ? 'SMALLINT'
+                    : 'INTEGER';
+              defaultExpr = `nextval('${tableName}_${colName}_seq')`;
+              isVolatile = true;
+              pushFinding({
+                ruleCode: 'PG_LOCK_VOLATILE_DEFAULT_REWRITE',
+                title: `ADD COLUMN ${tableName}.${colName} (${colType}) expands to volatile nextval() and rewrites table`,
+                severity: 'CRITICAL',
+                lockLevel: 'ACCESS EXCLUSIVE',
+                tableName,
+                secondaryTables: [],
+                columnName: colName,
+                newDataType: isSerialType ? baseInt : colType,
+                defaultExpression: defaultExpr,
+                lineStart: stmt.lineStart,
+                lineEnd: stmt.lineEnd,
+                sqlSnippet: actionSql,
+                tableRewrite: true,
+                fullTableScan: true,
+                rollingDeployBreak: true,
+                requiresManualDbaReview: false,
+                autoRewritable: true,
+                explanation: `${isSerialType ? colType.toUpperCase() : 'GENERATED AS IDENTITY'} implicitly attaches a volatile sequence nextval() default and NOT NULL constraint, forcing PostgreSQL to rewrite every row of ${tableName} under ACCESS EXCLUSIVE.`,
+                recommendation: `Create the sequence separately, add nullable ${colName} ${isSerialType ? baseInt : colType} in Phase 1, backfill in keyset batches in Phase 2, then validate NOT NULL in Phase 3.`,
+                pgVersionNotes: `PostgreSQL ${pgVersion} cannot use fast defaults for SERIAL or IDENTITY columns on populated tables and rewrites the heap under ACCESS EXCLUSIVE.`,
+              });
+              continue;
+            }
             if (defaultIdx !== -1) {
               const exprTokens: Token[] = [];
               let d = 0;
@@ -1625,11 +1690,30 @@ export function analyzeMigration(
     failClosed,
   });
 
+  // Mathematically verify Phase 1 (Expand) safety score via second deterministic pass
+  let postRewriteVerdict: Verdict = verdict;
+  let postRewriteSafetyScore = score;
+  let postRewriteHighestLock: LockLevel = highestLock;
+  if (!internalPass && plan.applicable && !failClosed) {
+    const phase1Audit = analyzeMigration(
+      plan.phases[0].sql,
+      { pgVersion, schemaSql: options.schemaSql, sourceName: '01_expand.sql' },
+      true,
+    );
+    postRewriteVerdict = phase1Audit.verdict;
+    postRewriteSafetyScore = phase1Audit.safetyScore;
+    postRewriteHighestLock =
+      phase1Audit.verdict === 'SAFE' ? 'SHARE UPDATE EXCLUSIVE' : phase1Audit.highestLock;
+  }
+
   return {
     pgVersion,
     sourceName,
     verdict,
     safetyScore: score,
+    postRewriteVerdict,
+    postRewriteSafetyScore,
+    postRewriteHighestLock,
     highestLock,
     statementCount: statements.length,
     hasTransactionBlock,

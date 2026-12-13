@@ -61,7 +61,6 @@ export function renderAuditMarkdown(report: AuditReport, issueKey?: string): str
         `**${f.id} (${f.ruleCode})**: ${f.title}`,
         `- Why: ${f.explanation}`,
         `- Fix: ${f.recommendation}`,
-        '',
       );
     }
     lines.push('</details>', '');
@@ -89,7 +88,7 @@ export function renderAuditMarkdown(report: AuditReport, issueKey?: string): str
         );
       }
     }
-    lines.push('', '</details>', '');
+    lines.push('</details>', '');
   }
 
   return lines.join('\n').trim();
@@ -138,7 +137,6 @@ export function renderPhasePlanMarkdown(
       '```sql',
       phase.sql.trim(),
       '```',
-      '',
       '</details>',
       '',
     );
@@ -159,7 +157,6 @@ export function renderOptionBMarkdown(report: AuditReport): string {
     '```sql',
     report.plan.guardedWrapperSql.trim(),
     '```',
-    '',
     '</details>',
   ].join('\n');
 }
@@ -176,7 +173,6 @@ export function renderOptionCMarkdown(report: AuditReport, actorLabel: string): 
     '```text',
     report.plan.waiverTemplate,
     '```',
-    '',
     '</details>',
   ].join('\n');
 }

@@ -282,9 +282,11 @@ export class LockSmithExecutor implements AgentExecutor {
 
       if (decision === 'A') {
         const createdSubtasks =
-          jira && issueKey
-            ? await jira.createExpandContractSubtasks(issueKey, projectKey, report)
-            : [];
+          priorState.createdSubtasks && priorState.createdSubtasks.length >= 3
+            ? priorState.createdSubtasks
+            : jira && issueKey
+              ? await jira.createExpandContractSubtasks(issueKey, projectKey, report)
+              : [];
 
         const updatedState: PersistedIssueState = {
           ...priorState,

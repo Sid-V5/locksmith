@@ -180,4 +180,84 @@ describe('Additional PostgreSQL Edge Cases', () => {
     expect(report.findings[0].ruleCode).toBe('PG_LOCK_ALTER_COLUMN_TYPE_REWRITE');
     expect(report.findings[0].newDataType).toBe('NUMERIC(18, 4)');
   });
+
+  it('detects SERIAL, BIGSERIAL, and GENERATED AS IDENTITY full-table rewrites', () => {
+    for (const ddl of [
+      `SET lock_timeout = '2s'; ALTER TABLE orders ADD COLUMN seq_id SERIAL;`,
+      `SET lock_timeout = '2s'; ALTER TABLE orders ADD COLUMN seq_id BIGSERIAL;`,
+      `SET lock_timeout = '2s'; ALTER TABLE orders ADD COLUMN seq_id BIGINT GENERATED ALWAYS AS IDENTITY;`,
+    ]) {
+      const report = analyzeMigration(ddl);
+      expect(report.verdict).toBe('BLOCK');
+      expect(report.findings[0].ruleCode).toBe('PG_LOCK_VOLATILE_DEFAULT_REWRITE');
+      expect(report.findings[0].tableRewrite).toBe(true);
+    }
+  });
+
+  it('treats STABLE DEFAULT now() as fast PG 11+ default while flagging VOLATILE clock_timestamp()', () => {
+    const safeNow = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE orders ADD COLUMN updated_at TIMESTAMPTZ NOT NULL DEFAULT now();`,
+    );
+    expect(safeNow.verdict).toBe('SAFE');
+    expect(safeNow.metrics.tableRewrites).toBe(0);
+
+    const badClock = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE orders ADD COLUMN updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp();`,
+    );
+    expect(badClock.verdict).toBe('BLOCK');
+    expect(badClock.metrics.tableRewrites).toBe(1);
+  });
+
+  it('preserves ON ONLY, USING gin, and partial WHERE predicate on CREATE INDEX CONCURRENTLY rewrite', () => {
+    const report = analyzeMigration(
+      `CREATE INDEX idx_orders_tags_active ON ONLY public.orders USING gin (tags) WHERE deleted_at IS NULL;`,
+    );
+    expect(report.findings[0].tableName).toBe('orders');
+    expect(report.findings[0].indexMethod).toBe('gin');
+    expect(report.findings[0].indexWhere).toBe('deleted_at IS NULL');
+    expect(report.plan.phases[0].sql).toContain(
+      'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_tags_active ON orders USING gin (tags) WHERE deleted_at IS NULL;',
+    );
+  });
+
+  it('preserves NOT NULL constraint during ALTER COLUMN TYPE Expand-Contract rewrite', () => {
+    const schema = `CREATE TABLE orders (id BIGINT PRIMARY KEY, total_cents INTEGER NOT NULL);`;
+    const report = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE orders ALTER COLUMN total_cents TYPE BIGINT;`,
+      { schemaSql: schema },
+    );
+    expect(report.plan.phases[0].sql).toContain(
+      'ADD CONSTRAINT chk_orders_total_cents_v2_not_null CHECK (total_cents_v2 IS NOT NULL) NOT VALID;',
+    );
+    expect(report.plan.phases[2].sql).toContain('VALIDATE CONSTRAINT chk_orders_total_cents_v2_not_null;');
+    expect(report.plan.phases[2].sql).toContain('ALTER COLUMN total_cents_v2 SET NOT NULL;');
+  });
+
+  it('uses type-accurate backfill defaults in 02_backfill_batched.sql for integer, uuid, and boolean columns', () => {
+    const schema = `CREATE TABLE orders (id BIGINT PRIMARY KEY, count_num INTEGER, ext_id UUID, is_paid BOOLEAN);`;
+    const report = analyzeMigration(
+      `SET lock_timeout = '2s';
+       ALTER TABLE orders ALTER COLUMN count_num SET NOT NULL;
+       ALTER TABLE orders ALTER COLUMN ext_id SET NOT NULL;
+       ALTER TABLE orders ALTER COLUMN is_paid SET NOT NULL;`,
+      { schemaSql: schema },
+    );
+    const backfill = report.plan.phases[1].sql;
+    expect(backfill).toContain('COALESCE(count_num, 0)');
+    expect(backfill).toContain('COALESCE(ext_id, gen_random_uuid())');
+    expect(backfill).toContain('COALESCE(is_paid, FALSE)');
+  });
+
+  it('mathematically verifies postRewriteSafetyScore === 100 and postRewriteVerdict === SAFE for rewritable outage migrations', () => {
+    const report = analyzeMigration(
+      `ALTER TABLE orders ALTER COLUMN total_cents TYPE BIGINT;
+       CREATE INDEX idx_orders_status ON orders (status);`,
+      { schemaSql: `CREATE TABLE orders (id BIGINT PRIMARY KEY, total_cents INTEGER NOT NULL, status TEXT);` },
+    );
+    expect(report.verdict).toBe('BLOCK');
+    expect(report.safetyScore).toBeLessThan(60);
+    expect(report.postRewriteVerdict).toBe('SAFE');
+    expect(report.postRewriteSafetyScore).toBe(100);
+    expect(report.postRewriteHighestLock).toBe('SHARE UPDATE EXCLUSIVE');
+  });
 });
