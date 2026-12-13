@@ -165,7 +165,7 @@ describe('PostgreSQL 14-17 Adversarial Regression Suite', () => {
     expect(gateMd).toContain('Reply with **B** or **C**');
   });
 
-  it('Fixture 09: preserves DROP COLUMN CASCADE and ATTACH PARTITION while reporting child ACCESS EXCLUSIVE', () => {
+  it('Fixture 09: withholds executable phases when non-rewritable ATTACH PARTITION is present and reports child ACCESS EXCLUSIVE', () => {
     const sql = `
       ALTER TABLE old_table DROP COLUMN obsolete CASCADE;
       ALTER TABLE events_p ATTACH PARTITION events_new FOR VALUES FROM (0) TO (100);
@@ -175,10 +175,10 @@ describe('PostgreSQL 14-17 Adversarial Regression Suite', () => {
     const attach = report.findings.find((f) => f.ruleCode === 'PG_LOCK_ATTACH_PARTITION');
     expect(attach?.lockLevel).toBe('ACCESS EXCLUSIVE');
     expect(attach?.secondaryTables).toContain('events_new');
-    // Plan must not claim full zero-downtime applicability when ATTACH PARTITION is non-rewritable
+    // Plan is inapplicable -> MUST withhold executable Phase 1 SQL (comment-only!)
     expect(report.plan.applicable).toBe(false);
-    expect(report.plan.phases[0].sql).toContain('ATTACH PARTITION events_new');
-    expect(report.plan.phases[2].sql).toContain('DROP COLUMN IF EXISTS obsolete CASCADE;');
+    expect(report.plan.phases[0].sql).toContain('MANUAL DBA REVIEW REQUIRED');
+    expect(report.plan.phases[0].sql).not.toMatch(/^\s*ALTER\s+TABLE/m);
   });
 
   it('Fixture 10 & lexical diagnostics: empty SQL is SAFE, unterminated comment/string fails closed', () => {
@@ -223,7 +223,7 @@ describe('PostgreSQL 14-17 Adversarial Regression Suite', () => {
     expect(resetTimeout.findings.some((f) => f.ruleCode === 'PG_MISSING_LOCK_TIMEOUT')).toBe(true);
   });
 
-  it('sanitizes dotted schema constraint names, creates BIGSERIAL sequences, preserves stored generated expressions, and uses ctid when no single-col PK exists', () => {
+  it('sanitizes dotted schema constraint names, creates BIGSERIAL sequences, uses (tableoid, ctid) without PK, and fails closed on STORED generated columns', () => {
     const qualified = analyzeMigration(
       `SET lock_timeout = '2s'; ALTER TABLE sales.orders ALTER COLUMN stamp SET NOT NULL;`,
     );
@@ -234,14 +234,16 @@ describe('PostgreSQL 14-17 Adversarial Regression Suite', () => {
       `SET lock_timeout = '2s'; ALTER TABLE events ADD COLUMN serial_num bigserial;`,
     );
     expect(bigserial.plan.phases[0].sql).toContain('CREATE SEQUENCE IF NOT EXISTS events_serial_num_seq;');
+    expect(bigserial.plan.phases[1].sql).toContain('SELECT tableoid AS _ls_oid, ctid AS _ls_ctid');
     expect(bigserial.plan.phases[2].sql).toContain('ALTER SEQUENCE events_serial_num_seq OWNED BY events.serial_num;');
 
+    // STORED generated column requires a trigger to keep values synchronized on future UPDATEs -> fail closed
     const generated = analyzeMigration(
       `SET lock_timeout = '2s'; ALTER TABLE users ADD COLUMN full_name TEXT GENERATED ALWAYS AS (first_name || ' ' || last_name) STORED;`,
     );
-    expect(generated.plan.phases[1].sql).toContain("SET full_name = (first_name || ' ' || last_name)");
-    expect(generated.plan.phases[1].sql).toContain('SELECT ctid');
-    expect(generated.plan.phases[1].sql).toContain('WHERE t.ctid = batch.ctid');
+    expect(generated.failClosed).toBe(true);
+    expect(generated.plan.applicable).toBe(false);
+    expect(generated.plan.phases[0].sql).toContain('MANUAL DBA REVIEW REQUIRED');
   });
 
   it('does not harden nullable volatile-default columns into NOT NULL', () => {
@@ -320,5 +322,101 @@ describe('PostgreSQL 14-17 Adversarial Regression Suite', () => {
 
     const phaseMd = renderPhasePlanMarkdown(report);
     expect(phaseMd).toContain('````sql');
+  });
+
+  it('avoids shadow column collisions, backfills NULLs under USING coalesce(), aliases PK _ls_pk, and wraps DROP+RENAME atomically', () => {
+    const schema = `CREATE TABLE items (id BIGINT PRIMARY KEY, a INTEGER, a_v2 INTEGER);`;
+    const report = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE items ALTER COLUMN a TYPE BIGINT USING coalesce(a, id + 42);`,
+      { schemaSql: schema, pgVersion: 17 },
+    );
+    expect(report.plan.applicable).toBe(true);
+    expect(report.plan.phases[0].sql).toContain('ADD COLUMN IF NOT EXISTS a_v3 BIGINT');
+    expect(report.plan.phases[1].sql).toContain('SELECT id AS _ls_pk');
+    expect(report.plan.phases[1].sql).toContain('WHERE a_v3 IS NULL\n');
+    expect(report.plan.phases[2].sql).toContain('BEGIN;\nSET LOCAL lock_timeout');
+    expect(report.plan.phases[2].sql).toContain('RENAME COLUMN a_v3 TO a;');
+  });
+
+  it('preserves NOT NULL and DEFAULT on RENAME COLUMN, preserves NULLS NOT DISTINCT, and skips DROP NOT NULL for DROP COLUMN IF EXISTS', () => {
+    const schema = `CREATE TABLE accounts (id BIGINT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'open');`;
+    const rename = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE accounts RENAME COLUMN state TO status;`,
+      { schemaSql: schema },
+    );
+    expect(rename.plan.phases[0].sql).toContain("ALTER COLUMN status SET DEFAULT 'open'");
+    expect(rename.plan.phases[2].sql).toContain('VALIDATE CONSTRAINT chk_accounts_status_not_null');
+    expect(rename.plan.phases[2].sql).toContain('ALTER COLUMN status SET NOT NULL');
+
+    const nnd = analyzeMigration(
+      `CREATE UNIQUE INDEX uq_email ON accounts (email) NULLS NOT DISTINCT;`,
+    );
+    expect(nnd.plan.phases[0].sql).toContain('NULLS NOT DISTINCT;');
+
+    const dropIfExists = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE accounts DROP COLUMN IF EXISTS legacy_col;`,
+    );
+    expect(dropIfExists.plan.phases[0].sql).not.toMatch(/^\s*ALTER\s+TABLE/m);
+  });
+
+  it('fails closed on partitioned table CONCURRENTLY / NOT VALID FK, explicit ROLLBACK, and same-migration constraint add+drop order conflicts', () => {
+    const partSchema = `
+      CREATE TABLE parent (id BIGINT PRIMARY KEY);
+      CREATE TABLE events (id BIGINT, created_at DATE, parent_id BIGINT) PARTITION BY RANGE (created_at);
+    `;
+    const partIdx = analyzeMigration(`CREATE INDEX idx_ev ON events (created_at);`, {
+      schemaSql: partSchema,
+    });
+    expect(partIdx.failClosed).toBe(true);
+    expect(partIdx.plan.applicable).toBe(false);
+
+    const partFk = analyzeMigration(
+      `ALTER TABLE events ADD CONSTRAINT fk_ev_parent FOREIGN KEY (parent_id) REFERENCES parent(id);`,
+      { schemaSql: partSchema },
+    );
+    expect(partFk.failClosed).toBe(true);
+    expect(partFk.plan.applicable).toBe(false);
+
+    const rolledBack = analyzeMigration(`
+      BEGIN;
+      SET lock_timeout = '2s';
+      CREATE INDEX idx_a ON parent (id);
+      ROLLBACK;
+      ALTER TABLE parent ADD COLUMN note TEXT;
+    `);
+    expect(rolledBack.failClosed).toBe(true);
+    expect(rolledBack.findings.some((f) => f.ruleCode === 'PG_TX_EXPLICIT_ROLLBACK')).toBe(true);
+    expect(rolledBack.findings.some((f) => f.ruleCode === 'PG_MISSING_LOCK_TIMEOUT')).toBe(true);
+
+    const savepoint = analyzeMigration(`
+      BEGIN;
+      SAVEPOINT sp1;
+      ROLLBACK TO SAVEPOINT sp1;
+      CREATE INDEX CONCURRENTLY idx_a ON parent (id);
+      COMMIT;
+    `);
+    expect(savepoint.findings.some((f) => f.ruleCode === 'PG_LOCK_CONCURRENT_IN_TX')).toBe(true);
+
+    const addThenDrop = analyzeMigration(`
+      SET lock_timeout = '2s';
+      ALTER TABLE child ADD CONSTRAINT fk_tmp FOREIGN KEY (parent_id) REFERENCES parent(id);
+      ALTER TABLE child DROP CONSTRAINT fk_tmp;
+    `);
+    expect(addThenDrop.failClosed).toBe(true);
+    expect(addThenDrop.findings.some((f) => f.ruleCode === 'PG_ORDER_DEPENDENCY_CONFLICT')).toBe(true);
+  });
+
+  it('handles same-statement DROP CONSTRAINT + SET NOT NULL and CTE-wrapped UPDATE', () => {
+    const schema = `CREATE TABLE inv (id BIGINT PRIMARY KEY, avail INT, CONSTRAINT avail_nn CHECK (avail IS NOT NULL));`;
+    const combined = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE inv ALTER COLUMN avail SET NOT NULL, DROP CONSTRAINT avail_nn;`,
+      { schemaSql: schema },
+    );
+    expect(combined.findings.some((f) => f.ruleCode === 'PG_LOCK_SET_NOT_NULL_SCAN')).toBe(true);
+
+    const cteDml = analyzeMigration(
+      `WITH todo AS (SELECT id FROM inv) UPDATE inv SET avail = 1 FROM todo WHERE inv.id = todo.id;`,
+    );
+    expect(cteDml.highestLock).toBe('ROW EXCLUSIVE');
   });
 });

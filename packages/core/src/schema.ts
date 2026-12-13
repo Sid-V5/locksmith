@@ -164,6 +164,10 @@ function parseCreateTable(
   const openIdx = tokens.findIndex((t, i) => i >= tableRef.nextIndex && t.value === '(');
   if (openIdx === -1) return;
   const closeIdx = findMatchingParen(tokens, openIdx);
+  const afterBody = tokens.slice(closeIdx + 1);
+  if (afterBody.some((t, i) => t.upper === 'PARTITION' && afterBody[i + 1]?.upper === 'BY')) {
+    table.isPartitioned = true;
+  }
   const bodyTokens = tokens.slice(openIdx + 1, closeIdx);
   const items = splitTopLevelCommas(bodyTokens);
 

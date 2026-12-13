@@ -29,6 +29,7 @@ export interface PersistedIssueState {
   taskId: string;
   contextId: string;
   tenantId: string;
+  ownerPrincipal?: string;
   issueKey: string;
   projectKey: string;
   pgVersion?: PgVersion;
@@ -36,6 +37,7 @@ export interface PersistedIssueState {
   decision?: HumanDecision;
   sourceName: string;
   migrationSql: string;
+  migrationSqlTruncated?: boolean;
   schemaSql?: string;
   report?: AuditReport;
   createdSubtasks: CreatedSubtaskRef[];
@@ -108,11 +110,16 @@ function makeAdfDoc(heading: string, lines: string[], sqlBlock?: string): Record
   ];
 
   if (sqlBlock && sqlBlock.trim().length > 0) {
-    content.push({
-      type: 'codeBlock',
-      attrs: { language: 'sql' },
-      content: [{ type: 'text', text: sqlBlock.trim().slice(0, 16_000) }],
-    });
+    const trimmed = sqlBlock.trim();
+    const CHUNK_SIZE = 15_000;
+    // Chunk large SQL cleanly across consecutive ADF codeBlocks instead of silently truncating
+    for (let offset = 0; offset < trimmed.length; offset += CHUNK_SIZE) {
+      content.push({
+        type: 'codeBlock',
+        attrs: { language: 'sql' },
+        content: [{ type: 'text', text: trimmed.slice(offset, offset + CHUNK_SIZE) }],
+      });
+    }
   }
 
   return {
@@ -160,12 +167,14 @@ export function trimStateForPropertyLimit(state: PersistedIssueState): Persisted
     return clone;
   }
 
-  // 4. Trim raw SQL payload bounds to guarantee <= MAX_PROPERTY_BYTES
+  // 4. Trim raw SQL payload bounds and flag truncation so cold-start NEVER silently re-audits a prefix
   if (clone.schemaSql && clone.schemaSql.length > 6000) {
     clone.schemaSql = clone.schemaSql.slice(0, 6000);
+    clone.migrationSqlTruncated = true;
   }
   if (clone.migrationSql.length > 10000) {
     clone.migrationSql = clone.migrationSql.slice(0, 10000);
+    clone.migrationSqlTruncated = true;
   }
   return clone;
 }

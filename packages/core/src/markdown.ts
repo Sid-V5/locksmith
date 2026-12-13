@@ -198,11 +198,9 @@ export function renderOptionBMarkdown(
     '',
     statusLine,
     '',
-    '<details>',
-    '<summary>Guarded SQL Wrapper (lock_timeout = 2s, statement_timeout = 30s)</summary>',
+    '**Guarded SQL Wrapper (`lock_timeout = 2s`, `statement_timeout = 30s`):**',
     '',
     safeCodeFence(report.plan.guardedWrapperSql, 'sql'),
-    '</details>',
   ].join('\n');
 }
 
@@ -220,10 +218,8 @@ export function renderOptionCMarkdown(
     '',
     statusLine,
     '',
-    '<details>',
-    '<summary>Waiver Record &amp; Risk Summary</summary>',
+    '**Waiver Record & Risk Summary:**',
     '',
     safeCodeFence(report.plan.waiverTemplate, 'text'),
-    '</details>',
   ].join('\n');
 }

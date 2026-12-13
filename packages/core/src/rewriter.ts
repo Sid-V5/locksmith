@@ -1,4 +1,4 @@
-import { getTable } from './schema.js';
+import { getColumn, getTable } from './schema.js';
 import { quoteSqlIdent, sanitizeLocalIdent } from './tokenizer.js';
 import {
   LOCK_RANK,
@@ -49,7 +49,7 @@ function buildBackfillLoop(
       `-- ${comment}`,
       `-- Execute in a loop outside a single long transaction until 0 rows are updated (and remaining count = 0).`,
       `WITH batch AS (`,
-      `  SELECT ${singlePk}`,
+      `  SELECT ${singlePk} AS _ls_pk`,
       `  FROM ${tableSql}`,
       `  WHERE ${whereCondition}`,
       `  ORDER BY ${singlePk}`,
@@ -59,7 +59,7 @@ function buildBackfillLoop(
       `UPDATE ${tableSql} AS t`,
       `SET ${setClause}`,
       `FROM batch`,
-      `WHERE t.${singlePk} = batch.${singlePk};`,
+      `WHERE t.${singlePk} = batch._ls_pk;`,
       `-- Convergence check (must return 0 BEFORE running Phase 3):`,
       `-- SELECT COUNT(*) AS remaining_rows FROM ${tableSql} WHERE ${whereCondition};`,
     ].join('\n');
@@ -67,10 +67,10 @@ function buildBackfillLoop(
 
   return [
     `-- ${comment}`,
-    `-- Uses PostgreSQL system column ctid because no single-column PRIMARY KEY was declared in schema.sql.`,
+    `-- Uses PostgreSQL system columns (tableoid, ctid) so batching stays exact on both heap and partitioned tables.`,
     `-- Execute in a loop outside a single long transaction until remaining_rows = 0.`,
     `WITH batch AS (`,
-    `  SELECT ctid`,
+    `  SELECT tableoid AS _ls_oid, ctid AS _ls_ctid`,
     `  FROM ${tableSql}`,
     `  WHERE ${whereCondition}`,
     `  LIMIT 5000`,
@@ -79,7 +79,7 @@ function buildBackfillLoop(
     `UPDATE ${tableSql} AS t`,
     `SET ${setClause}`,
     `FROM batch`,
-    `WHERE t.ctid = batch.ctid;`,
+    `WHERE t.tableoid = batch._ls_oid AND t.ctid = batch._ls_ctid;`,
     `-- Convergence check (must return 0 BEFORE running Phase 3):`,
     `-- SELECT COUNT(*) AS remaining_rows FROM ${tableSql} WHERE ${whereCondition};`,
   ].join('\n');
@@ -103,15 +103,19 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
       (!f.autoRewritable && (f.severity === 'CRITICAL' || f.severity === 'HIGH')),
   );
 
-  // If fail-closed (DO $$, EXECUTE, unterminated syntax, unknown custom volatility, PK drop),
-  // NEVER emit executable original DDL into 01_expand.sql!
-  if (failClosed) {
+  // If fail-closed OR any non-rewritable blocking/high-risk finding is present,
+  // NEVER emit executable SQL into 01_expand.sql / 02_backfill / 03_contract!
+  if (failClosed || hasNonRewritableBlocking) {
     const manualLines = [
       `-- MANUAL DBA REVIEW REQUIRED (PostgreSQL ${pgVersion})`,
       `-- Automated Expand-Contract rewrite is intentionally withheld (fail-closed safety).`,
       `-- Review the flagged findings before running any DDL in production:`,
       ...findings
-        .filter((f) => f.requiresManualDbaReview)
+        .filter(
+          (f) =>
+            f.requiresManualDbaReview ||
+            (!f.autoRewritable && (f.severity === 'CRITICAL' || f.severity === 'HIGH')),
+        )
         .map((f) => `--   [${f.id}] L${f.lineStart} ${f.ruleCode}: ${f.title}`),
       `-- Next steps: Use Option B (maintenance window with lock_timeout) or Option C (DBA waiver).`,
     ].join('\n');
@@ -223,13 +227,23 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
 
     switch (f.ruleCode) {
       case 'PG_LOCK_ALTER_COLUMN_TYPE_REWRITE': {
-        const shadowNorm = `${colNorm}_v2`;
+        const tblMeta = f.tableName ? getTable(catalog, f.tableName) : undefined;
+        let shadowNorm = `${colNorm}_v2`;
+        let suffix = 2;
+        while (getColumn(tblMeta, shadowNorm)) {
+          suffix++;
+          shadowNorm = `${colNorm}_v${suffix}`;
+        }
         const shadowSql = quoteSqlIdent(shadowNorm);
         const targetType = f.newDataType ?? 'bigint';
         const chkShadow = sanitizeLocalIdent(`chk_${tblNorm}_${shadowNorm}_not_null`);
         const backfillExpr = f.usingExpression
           ? `(${f.usingExpression})`
           : `${colSql}::${targetType}`;
+        // When USING is supplied (e.g. coalesce(col, 42)), NULL source rows may produce non-NULL targets!
+        const backfillWhere = f.usingExpression
+          ? `${shadowSql} IS NULL`
+          : `${shadowSql} IS NULL AND ${colSql} IS NOT NULL`;
 
         expandTxLines.push(
           `-- [${f.id}] Avoid full-table rewrite on ${tblNorm}.${colNorm} -> ${targetType}`,
@@ -250,7 +264,7 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
             catalog,
             f.tableName,
             `${shadowSql} = ${backfillExpr}`,
-            `${shadowSql} IS NULL AND ${colSql} IS NOT NULL`,
+            backfillWhere,
             `[${f.id}] Backfill ${tblNorm}.${shadowNorm} using ${backfillExpr} in 5,000-row batches`,
           ),
           '',
@@ -258,7 +272,7 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
 
         contractTxLines.push(
           `-- [${f.id}] Cut over ${tblNorm}.${shadowNorm} after application reads/writes ${shadowNorm}`,
-          `-- Note: Recreate any indexes referencing ${colSql} on ${shadowSql} CONCURRENTLY before dropping ${colSql}.`,
+          `-- Note: Recreate any indexes referencing ${colSql} on ${shadowSql} CONCURRENTLY before cutting over.`,
           ...(f.wasNotNull
             ? [
                 `-- Add NOT VALID check AFTER backfill & dual-write rollout (outside a single tx so ACCESS EXCLUSIVE releases before VALIDATE scans):`,
@@ -268,11 +282,15 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
                 `ALTER TABLE ${tblSql} DROP CONSTRAINT IF EXISTS ${chkShadow};`,
               ]
             : []),
+          `-- Atomic swap so concurrent connections never see a missing column between DROP and RENAME:`,
+          `BEGIN;`,
+          `SET LOCAL lock_timeout = '2s';`,
           `ALTER TABLE ${tblSql} DROP COLUMN IF EXISTS ${colSql};`,
           `ALTER TABLE ${tblSql} RENAME COLUMN ${shadowSql} TO ${colSql};`,
+          `COMMIT;`,
           '',
         );
-        if (f.wasNotNull) contractNeedsAutocommit = true;
+        contractNeedsAutocommit = true;
         phase3MaxLock = higher(phase3MaxLock, 'ACCESS EXCLUSIVE');
         hasExpandWork = true;
         hasBackfillWork = true;
@@ -414,37 +432,27 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
           '',
         );
 
-        if (f.defaultExpression) {
-          backfillBlocks.push(
-            buildBackfillLoop(
-              tblSql,
-              catalog,
-              f.tableName,
-              `${colSql} = ${f.defaultExpression}`,
-              `${colSql} IS NULL`,
-              `[${f.id}] Backfill NULL rows in ${tblNorm}.${colNorm} using existing schema DEFAULT (${f.defaultExpression})`,
-            ),
-            '',
-          );
-        } else {
-          backfillBlocks.push(
-            `-- [${f.id}] ACTION REQUIRED: Backfill existing NULL rows in ${tblNorm}.${colNorm} with a business-approved value.`,
-            `-- LockSmith intentionally does NOT invent synthetic values (such as 0 or FALSE) that could corrupt domain data.`,
-            `-- Replace <APPROVED_VALUE> and uncomment to execute in a loop until remaining_nulls = 0:`,
-            ...buildBackfillLoop(
-              tblSql,
-              catalog,
-              f.tableName,
-              `${colSql} = <APPROVED_VALUE>`,
-              `${colSql} IS NULL`,
-              `Keyset/CTID batch template for ${tblNorm}.${colNorm}`,
-            )
-              .split('\n')
-              .map((line) => (line.startsWith('--') ? line : `-- ${line}`)),
-            `SELECT COUNT(*) AS remaining_nulls FROM ${tblSql} WHERE ${colSql} IS NULL;`,
-            '',
-          );
-        }
+        // Never auto-overwrite pre-existing NULLs even if a DEFAULT exists (PostgreSQL SET NOT NULL fails with 23502 on existing NULLs!)
+        const suggestedExpr = f.defaultExpression
+          ? `${f.defaultExpression} /* verify business approval before applying */`
+          : '<APPROVED_VALUE>';
+        backfillBlocks.push(
+          `-- [${f.id}] ACTION REQUIRED: Verify or backfill existing NULL rows in ${tblNorm}.${colNorm} with a business-approved value.`,
+          `-- LockSmith intentionally does NOT auto-mutate existing NULL rows because PostgreSQL SET NOT NULL rejects NULLs instead of silently filling them.`,
+          `-- Replace ${suggestedExpr} and uncomment to execute in a loop until remaining_nulls = 0:`,
+          ...buildBackfillLoop(
+            tblSql,
+            catalog,
+            f.tableName,
+            `${colSql} = ${suggestedExpr}`,
+            `${colSql} IS NULL`,
+            `Keyset/CTID batch template for ${tblNorm}.${colNorm}`,
+          )
+            .split('\n')
+            .map((line) => (line.startsWith('--') ? line : `-- ${line}`)),
+          `SELECT COUNT(*) AS remaining_nulls FROM ${tblSql} WHERE ${colSql} IS NULL;`,
+          '',
+        );
 
         contractTxLines.push(
           `-- [${f.id}] Add NOT VALID check + validate online under SHARE UPDATE EXCLUSIVE (PG 12+ skips SET NOT NULL scan)`,
@@ -519,10 +527,11 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
           const usingClause = f.indexMethod ? ` USING ${f.indexMethod}` : '';
           const cols = f.indexColumns || 'id';
           const includeClause = f.indexInclude ? ` INCLUDE (${f.indexInclude})` : '';
+          const nullsClause = f.indexNullsNotDistinct ? ' NULLS NOT DISTINCT' : '';
           const whereClause = f.indexWhere ? ` WHERE ${f.indexWhere}` : '';
           expandNonTxLines.push(
             `-- [${f.id}] Non-transactional online index build (SHARE UPDATE EXCLUSIVE, zero write blocking)`,
-            `CREATE ${uniq}INDEX CONCURRENTLY IF NOT EXISTS ${idxSql} ON ${tblSql}${usingClause} (${cols})${includeClause}${whereClause};`,
+            `CREATE ${uniq}INDEX CONCURRENTLY IF NOT EXISTS ${idxSql} ON ${tblSql}${usingClause} (${cols})${includeClause}${nullsClause}${whereClause};`,
           );
           phase1MaxLock = higher(phase1MaxLock, 'SHARE UPDATE EXCLUSIVE');
           hasExpandWork = true;
@@ -537,10 +546,11 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
           const usingClause = f.indexMethod ? ` USING ${f.indexMethod}` : '';
           const cols = f.indexColumns || 'id';
           const includeClause = f.indexInclude ? ` INCLUDE (${f.indexInclude})` : '';
+          const nullsClause = f.indexNullsNotDistinct ? ' NULLS NOT DISTINCT' : '';
           const whereClause = f.indexWhere ? ` WHERE ${f.indexWhere}` : '';
           expandNonTxLines.push(
             `-- [${f.id}] Moved outside BEGIN...COMMIT transaction block`,
-            `CREATE ${uniq}INDEX CONCURRENTLY IF NOT EXISTS ${idxSql} ON ${tblSql}${usingClause} (${cols})${includeClause}${whereClause};`,
+            `CREATE ${uniq}INDEX CONCURRENTLY IF NOT EXISTS ${idxSql} ON ${tblSql}${usingClause} (${cols})${includeClause}${nullsClause}${whereClause};`,
           );
           phase1MaxLock = higher(phase1MaxLock, 'SHARE UPDATE EXCLUSIVE');
           hasExpandWork = true;
@@ -599,12 +609,19 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
       }
 
       case 'PG_ROLLING_DEPLOY_DROP_COLUMN': {
-        expandTxLines.push(
-          `-- [${f.id}] Defer DROP COLUMN ${tblNorm}.${colNorm} until Phase 3 so N-1 pods keep running`,
-          `ALTER TABLE ${tblSql} ALTER COLUMN ${colSql} DROP NOT NULL;`,
-          '',
-        );
-        phase1MaxLock = higher(phase1MaxLock, 'ACCESS EXCLUSIVE');
+        if (f.dropIfExists) {
+          expandTxLines.push(
+            `-- [${f.id}] Defer DROP COLUMN IF EXISTS ${tblNorm}.${colNorm} until Phase 3 (skip DROP NOT NULL in Phase 1 in case column is absent)`,
+            '',
+          );
+        } else {
+          expandTxLines.push(
+            `-- [${f.id}] Defer DROP COLUMN ${tblNorm}.${colNorm} until Phase 3 so N-1 pods keep running`,
+            `ALTER TABLE ${tblSql} ALTER COLUMN ${colSql} DROP NOT NULL;`,
+            '',
+          );
+          phase1MaxLock = higher(phase1MaxLock, 'ACCESS EXCLUSIVE');
+        }
 
         contractTxLines.push(
           `-- [${f.id}] Drop ${tblNorm}.${colNorm} ONLY after 100% of app pods stop selecting or writing it`,
@@ -619,10 +636,18 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
 
       case 'PG_ROLLING_DEPLOY_RENAME': {
         const newColSql = f.newDataType ?? quoteSqlIdent(`${colNorm}_new`);
+        const newColNorm = newColSql.replace(/^"+|"+$/g, '').toLowerCase();
         const colType = getTable(catalog, tblNorm)?.columns[colNorm]?.dataType ?? 'text';
+        const chkRename = sanitizeLocalIdent(`chk_${tblNorm}_${newColNorm}_not_null`);
         expandTxLines.push(
           `-- [${f.id}] Expand for rename ${tblNorm}.${colNorm} -> ${newColSql} without breaking N-1 pods`,
           `ALTER TABLE ${tblSql} ADD COLUMN IF NOT EXISTS ${newColSql} ${colType};`,
+          ...(f.defaultExpression
+            ? [
+                `-- Preserve original column default on renamed column for new writes`,
+                `ALTER TABLE ${tblSql} ALTER COLUMN ${newColSql} SET DEFAULT ${f.defaultExpression};`,
+              ]
+            : []),
           '',
         );
         phase1MaxLock = higher(phase1MaxLock, 'ACCESS EXCLUSIVE');
@@ -640,10 +665,20 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
         );
 
         contractTxLines.push(
-          `-- [${f.id}] Drop legacy column ${tblNorm}.${colNorm} after verifying 0 remaining NULLs in ${newColSql} and switching reads`,
+          `-- [${f.id}] Finalize rename ${tblNorm}.${colNorm} -> ${newColSql} after verifying 0 remaining NULLs and switching reads`,
+          `-- Note: Recreate any indexes referencing ${colSql} on ${newColSql} CONCURRENTLY before dropping ${colSql}.`,
+          ...(f.wasNotNull
+            ? [
+                `ALTER TABLE ${tblSql} ADD CONSTRAINT ${chkRename} CHECK (${newColSql} IS NOT NULL) NOT VALID;`,
+                `ALTER TABLE ${tblSql} VALIDATE CONSTRAINT ${chkRename};`,
+                `ALTER TABLE ${tblSql} ALTER COLUMN ${newColSql} SET NOT NULL;`,
+                `ALTER TABLE ${tblSql} DROP CONSTRAINT IF EXISTS ${chkRename};`,
+              ]
+            : []),
           `ALTER TABLE ${tblSql} DROP COLUMN IF EXISTS ${colSql};`,
           '',
         );
+        if (f.wasNotNull) contractNeedsAutocommit = true;
         phase3MaxLock = higher(phase3MaxLock, 'ACCESS EXCLUSIVE');
         hasExpandWork = true;
         hasBackfillWork = true;

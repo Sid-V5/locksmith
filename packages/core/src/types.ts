@@ -78,6 +78,7 @@ export interface TableSchema {
   primaryKey: string | null;
   checkNotNullColumns: string[];
   checkNotNullConstraints: CheckNotNullConstraint[];
+  isPartitioned?: boolean;
 }
 
 export interface SchemaCatalog {
@@ -89,6 +90,9 @@ export interface PassthroughDdl {
   sql: string;
   runInTransaction: boolean;
   lockLevel: LockLevel;
+  tableName?: string | null;
+  dropsConstraint?: string;
+  stmtIndex?: number;
 }
 
 export interface Finding {
@@ -120,12 +124,15 @@ export interface Finding {
   indexInclude?: string;
   indexWhere?: string;
   indexUnique?: boolean;
+  indexNullsNotDistinct?: boolean;
   wasNotNull?: boolean;
   hasNotNull?: boolean;
   dropCascade?: boolean;
+  dropIfExists?: boolean;
   isSerialType?: boolean;
   sequenceName?: string;
   concurrentStmtKind?: 'CREATE_INDEX' | 'DROP_INDEX' | 'REINDEX' | 'DETACH_PARTITION';
+  stmtIndex?: number;
   lineStart: number;
   lineEnd: number;
   sqlSnippet: string;

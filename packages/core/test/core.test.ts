@@ -644,10 +644,12 @@ describe('Jira-Safe Markdown Renderer', () => {
       renderOptionCMarkdown(report, 'eng-user'),
     ];
 
-    for (const md of outputs) {
+    for (const [idx, md] of outputs.entries()) {
       expect(md).not.toMatch(/<details\s+open/i);
-      expect(md).toContain('<details>');
-      expect(md).toContain('<summary>');
+      if (idx < 3) {
+        expect(md).toContain('<details>');
+        expect(md).toContain('<summary>');
+      }
       expect(md).not.toContain('\u2014'); // zero em dashes
     }
 

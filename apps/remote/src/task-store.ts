@@ -21,6 +21,12 @@ function normalizePgVersion(v: unknown): PgVersion {
  * cannot inject arbitrary Phase SQL or bypass fail-closed gates.
  */
 export function rehydrateVerifiedIssueState(state: PersistedIssueState): PersistedIssueState {
+  // Never re-analyze a truncated SQL prefix or trust a serialized report when SQL is missing
+  if (state.migrationSqlTruncated) {
+    const sanitized = { ...state, createdSubtasks: Array.isArray(state.createdSubtasks) ? state.createdSubtasks : [] };
+    delete sanitized.report;
+    return sanitized;
+  }
   if (typeof state.migrationSql === 'string' && state.migrationSql.trim().length > 0) {
     const pgVersion = normalizePgVersion(state.pgVersion ?? state.report?.pgVersion);
     const verifiedReport = analyzeMigration(state.migrationSql, {
@@ -35,10 +41,12 @@ export function rehydrateVerifiedIssueState(state: PersistedIssueState): Persist
       createdSubtasks: Array.isArray(state.createdSubtasks) ? state.createdSubtasks : [],
     };
   }
-  return {
+  const sanitized = {
     ...state,
     createdSubtasks: Array.isArray(state.createdSubtasks) ? state.createdSubtasks : [],
   };
+  delete sanitized.report;
+  return sanitized;
 }
 
 /**
@@ -137,16 +145,22 @@ export class LockSmithTaskStore {
     const cached = this.tenantBucket(tenantId).get(taskId);
 
     if (cached) {
-      // Enforce Jira issue read authorization on warm-cache hits when caller has a user token
+      const state = this.stateByTenantTask.get(compositeKey);
       const boundIssueKey =
-        this.stateByTenantTask.get(compositeKey)?.issueKey ??
-        this.issueKeyByTenantTask.get(compositeKey);
+        state?.issueKey ?? this.issueKeyByTenantTask.get(compositeKey);
       if (boundIssueKey && scope?.forge?.userToken) {
         const jira = createJiraClient(scope.forge, this.fetchImpl);
         const allowed = await jira.canAccessIssue(boundIssueKey);
         if (!allowed) {
           return undefined;
         }
+      } else if (
+        scope?.forge &&
+        state?.ownerPrincipal &&
+        state.ownerPrincipal !== scope.forge.principal
+      ) {
+        // Without a userToken or bound issue, enforce creator principal isolation within the tenant
+        return undefined;
       }
       return cached;
     }
@@ -182,26 +196,28 @@ export class LockSmithTaskStore {
     const bucket = this.tenantBucket(tenantId);
     let tasks = Array.from(bucket.values());
 
-    // Filter out tasks tied to issues the caller cannot read when userToken is present
-    if (scope?.forge?.userToken && tasks.length > 0) {
-      const jira = createJiraClient(scope.forge, this.fetchImpl);
+    // Enforce per-issue authorization (or principal isolation when userToken/issue binding is absent)
+    if (scope?.forge && tasks.length > 0) {
+      const jira = scope.forge.userToken
+        ? createJiraClient(scope.forge, this.fetchImpl)
+        : null;
       const checked: Task[] = [];
       const accessCache = new Map<string, boolean>();
       for (const t of tasks) {
         const compositeKey = `${tenantId}:${t.id}`;
+        const state = this.stateByTenantTask.get(compositeKey);
         const boundIssueKey =
-          this.stateByTenantTask.get(compositeKey)?.issueKey ??
-          this.issueKeyByTenantTask.get(compositeKey);
-        if (!boundIssueKey) {
+          state?.issueKey ?? this.issueKeyByTenantTask.get(compositeKey);
+        if (boundIssueKey && jira) {
+          let allowed = accessCache.get(boundIssueKey);
+          if (allowed === undefined) {
+            allowed = await jira.canAccessIssue(boundIssueKey);
+            accessCache.set(boundIssueKey, allowed);
+          }
+          if (allowed) checked.push(t);
+        } else if (!state?.ownerPrincipal || state.ownerPrincipal === scope.forge.principal) {
           checked.push(t);
-          continue;
         }
-        let allowed = accessCache.get(boundIssueKey);
-        if (allowed === undefined) {
-          allowed = await jira.canAccessIssue(boundIssueKey);
-          accessCache.set(boundIssueKey, allowed);
-        }
-        if (allowed) checked.push(t);
       }
       tasks = checked;
     }

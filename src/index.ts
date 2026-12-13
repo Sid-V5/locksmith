@@ -32,6 +32,7 @@ interface PanelStoredState {
   decision?: 'A' | 'B' | 'C' | 'UNKNOWN';
   sourceName: string;
   migrationSql: string;
+  migrationSqlTruncated?: boolean;
   schemaSql?: string;
   report?: AuditReport;
   createdSubtasks: CreatedSubtaskRef[];
@@ -64,11 +65,15 @@ function makeAdfDoc(heading: string, paragraphs: string[], sqlBlock?: string): R
   ];
 
   if (sqlBlock && sqlBlock.trim().length > 0) {
-    content.push({
-      type: 'codeBlock',
-      attrs: { language: 'sql' },
-      content: [{ type: 'text', text: sqlBlock.trim().slice(0, 16_000) }],
-    });
+    const trimmed = sqlBlock.trim();
+    const CHUNK_SIZE = 15_000;
+    for (let offset = 0; offset < trimmed.length; offset += CHUNK_SIZE) {
+      content.push({
+        type: 'codeBlock',
+        attrs: { language: 'sql' },
+        content: [{ type: 'text', text: trimmed.slice(offset, offset + CHUNK_SIZE) }],
+      });
+    }
   }
 
   return {
@@ -90,14 +95,24 @@ function trimStateForProperty(state: PanelStoredState): PanelStoredState {
   }
   if (clone.schemaSql && clone.schemaSql.length > 6000) {
     clone.schemaSql = clone.schemaSql.slice(0, 6000);
+    clone.migrationSqlTruncated = true;
   }
   if (clone.migrationSql.length > 10000) {
     clone.migrationSql = clone.migrationSql.slice(0, 10000);
+    clone.migrationSqlTruncated = true;
   }
   return clone;
 }
 
 function rehydrateStoredReport(state: PanelStoredState): PanelStoredState {
+  if (state.migrationSqlTruncated) {
+    const sanitized = {
+      ...state,
+      createdSubtasks: Array.isArray(state.createdSubtasks) ? state.createdSubtasks : [],
+    };
+    delete sanitized.report;
+    return sanitized;
+  }
   if (typeof state.migrationSql === 'string' && state.migrationSql.trim().length > 0) {
     const pgVersion = normalizePgVersion(state.pgVersion ?? state.report?.pgVersion);
     return {
@@ -111,10 +126,12 @@ function rehydrateStoredReport(state: PanelStoredState): PanelStoredState {
       createdSubtasks: Array.isArray(state.createdSubtasks) ? state.createdSubtasks : [],
     };
   }
-  return {
+  const sanitized = {
     ...state,
     createdSubtasks: Array.isArray(state.createdSubtasks) ? state.createdSubtasks : [],
   };
+  delete sanitized.report;
+  return sanitized;
 }
 
 async function saveIssueProperty(issueKey: string, state: PanelStoredState): Promise<boolean> {

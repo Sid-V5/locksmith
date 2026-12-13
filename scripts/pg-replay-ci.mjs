@@ -23,13 +23,13 @@ function psql(sql, dbUrl = PG_URL) {
 }
 
 function execPhase(phaseSql, runInTransaction, dbUrl) {
-  const stmts = tokenizeStatements(phaseSql).map((s) => `${s.rawSql};`);
   if (runInTransaction) {
+    const stmts = tokenizeStatements(phaseSql).map((s) => `${s.rawSql};`);
     psql(`BEGIN;\n${stmts.join('\n')}\nCOMMIT;`, dbUrl);
   } else {
-    for (const s of stmts) {
-      psql(s, dbUrl);
-    }
+    // Run in a single psql session without -1 so top-level statements autocommit
+    // (required for CONCURRENTLY & VALIDATE CONSTRAINT) while explicit BEGIN...COMMIT cutovers execute atomically.
+    psql(phaseSql, dbUrl);
   }
 }
 

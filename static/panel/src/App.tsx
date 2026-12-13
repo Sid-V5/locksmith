@@ -731,6 +731,7 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="ls-btn"
+                    disabled={!canAutoRewrite && activePhase !== 'B' && activePhase !== 'C'}
                     onClick={() => void handleCopySql(activeArtifact.sql)}
                   >
                     {copiedPhase ? 'Copied' : `Copy ${activeArtifact.filename}`}
@@ -738,6 +739,7 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="ls-btn"
+                    disabled={!canAutoRewrite && activePhase !== 'B' && activePhase !== 'C'}
                     onClick={() => handleDownloadSql(activeArtifact.filename, activeArtifact.sql)}
                   >
                     Download

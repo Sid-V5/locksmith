@@ -299,8 +299,11 @@ export function analyzeMigration(
   let hasTransactionBlock = false;
   let sessionLockTimeout = false;
   let localLockTimeout: boolean | null = null;
+  let preTxSessionLockTimeout = false;
   let sessionStmtTimeout = false;
   let localStmtTimeout: boolean | null = null;
+  let preTxSessionStmtTimeout = false;
+  let sawDdlInCurrentTx = false;
   let everHadLockTimeout = false;
   let everHadStmtTimeout = false;
 
@@ -360,16 +363,62 @@ export function analyzeMigration(
     const t1 = tokens[1]?.upper ?? '';
     const t2 = tokens[2]?.upper ?? '';
 
-    // 1. Transaction control (SET LOCAL expires at COMMIT / ROLLBACK!)
+    // 1. Transaction control (handle SAVEPOINT + ROLLBACK reverting session SETs!)
     if (t0 === 'BEGIN' || (t0 === 'START' && t1 === 'TRANSACTION')) {
       inTransaction = true;
       hasTransactionBlock = true;
+      preTxSessionLockTimeout = sessionLockTimeout;
+      preTxSessionStmtTimeout = sessionStmtTimeout;
+      sawDdlInCurrentTx = false;
       continue;
     }
-    if (t0 === 'COMMIT' || t0 === 'END' || t0 === 'ROLLBACK' || t0 === 'ABORT') {
+    if (t0 === 'SAVEPOINT' || (t0 === 'RELEASE' && t1 === 'SAVEPOINT')) {
+      continue;
+    }
+    if ((t0 === 'ROLLBACK' || t0 === 'ABORT') && t1 === 'TO') {
+      // ROLLBACK TO [SAVEPOINT] stays inside the open transaction!
+      continue;
+    }
+    if (t0 === 'COMMIT' || t0 === 'END') {
       inTransaction = false;
       localLockTimeout = null;
       localStmtTimeout = null;
+      sawDdlInCurrentTx = false;
+      continue;
+    }
+    if (t0 === 'ROLLBACK' || t0 === 'ABORT') {
+      if (inTransaction) {
+        // PostgreSQL reverts session SET calls executed inside a rolled-back transaction!
+        sessionLockTimeout = preTxSessionLockTimeout;
+        sessionStmtTimeout = preTxSessionStmtTimeout;
+        if (sawDdlInCurrentTx) {
+          pushFinding({
+            ruleCode: 'PG_TX_EXPLICIT_ROLLBACK',
+            title: 'Explicit ROLLBACK aborts preceding DDL in transaction block',
+            severity: 'HIGH',
+            lockLevel: 'NONE',
+            tableName: null,
+            secondaryTables: [],
+            lineStart: stmt.lineStart,
+            lineEnd: stmt.lineEnd,
+            sqlSnippet: stmt.rawSql,
+            tableRewrite: false,
+            fullTableScan: false,
+            rollingDeployBreak: false,
+            requiresManualDbaReview: true,
+            autoRewritable: false,
+            explanation:
+              'This script contains an explicit ROLLBACK after DDL statements. Rewriting into separate phases would commit changes that the original script rolls back.',
+            recommendation:
+              'Remove dry-run ROLLBACK before synthesizing production Expand-Contract phases, or execute manually.',
+            pgVersionNotes: `PostgreSQL ${pgVersion} discards all DDL and session SET changes executed inside a rolled-back transaction.`,
+          });
+        }
+      }
+      inTransaction = false;
+      localLockTimeout = null;
+      localStmtTimeout = null;
+      sawDdlInCurrentTx = false;
       continue;
     }
 
@@ -530,6 +579,7 @@ export function analyzeMigration(
       let indexMethod: string | undefined;
       let indexInclude: string | undefined;
       let indexWhere: string | undefined;
+      let indexNullsNotDistinct = false;
       if (tableRef) {
         let afterTable = tableRef.nextIndex;
         if (tokens[afterTable]?.upper === 'USING' && tokens[afterTable + 1]) {
@@ -549,6 +599,16 @@ export function analyzeMigration(
               indexInclude = tokensToSql(tail.slice(incOpen + 1, incClose));
             }
           }
+          if (
+            tail.some(
+              (t, idx2) =>
+                t.upper === 'NULLS' &&
+                tail[idx2 + 1]?.upper === 'NOT' &&
+                tail[idx2 + 2]?.upper === 'DISTINCT',
+            )
+          ) {
+            indexNullsNotDistinct = true;
+          }
           const whereIdx = tail.findIndex((t) => t.upper === 'WHERE');
           if (whereIdx !== -1) {
             indexWhere = tokensToSql(tail.slice(whereIdx + 1));
@@ -556,7 +616,9 @@ export function analyzeMigration(
         }
       }
 
+      if (inTransaction) sawDdlInCurrentTx = true;
       const fallbackIdx = sanitizeLocalIdent(`idx_${tableName}_${indexCols || 'col'}`);
+      const isPartitionedParent = Boolean(getTable(catalog, tableName)?.isPartitioned);
 
       if (isConcurrent && inTransaction) {
         pushFinding({
@@ -574,19 +636,22 @@ export function analyzeMigration(
           indexInclude,
           indexWhere,
           indexUnique: isUnique,
+          indexNullsNotDistinct,
           concurrentStmtKind: 'CREATE_INDEX',
+          stmtIndex: stmt.index,
           lineStart: stmt.lineStart,
           lineEnd: stmt.lineEnd,
           sqlSnippet: stmt.rawSql,
           tableRewrite: false,
           fullTableScan: false,
           rollingDeployBreak: false,
-          requiresManualDbaReview: false,
-          autoRewritable: true,
+          requiresManualDbaReview: isPartitionedParent,
+          autoRewritable: !isPartitionedParent,
           explanation:
             'PostgreSQL forbids CREATE INDEX CONCURRENTLY inside an explicit BEGIN...COMMIT transaction block and aborts the deployment at runtime.',
-          recommendation:
-            'Move CREATE INDEX CONCURRENTLY into a non-transactional migration step outside BEGIN/COMMIT.',
+          recommendation: isPartitionedParent
+            ? 'For partitioned tables, run CREATE INDEX ON ONLY parent, build CONCURRENTLY on each partition, then ALTER INDEX parent ATTACH PARTITION.'
+            : 'Move CREATE INDEX CONCURRENTLY into a non-transactional migration step outside BEGIN/COMMIT.',
           pgVersionNotes: `PostgreSQL ${pgVersion} raises SQLSTATE 25001 (CREATE INDEX CONCURRENTLY cannot run inside a transaction block).`,
         });
       } else if (!isConcurrent) {
@@ -605,17 +670,23 @@ export function analyzeMigration(
           indexInclude,
           indexWhere,
           indexUnique: isUnique,
+          indexNullsNotDistinct,
+          stmtIndex: stmt.index,
           lineStart: stmt.lineStart,
           lineEnd: stmt.lineEnd,
           sqlSnippet: stmt.rawSql,
           tableRewrite: false,
           fullTableScan: true,
           rollingDeployBreak: false,
-          requiresManualDbaReview: false,
-          autoRewritable: true,
-          explanation: `CREATE ${isUnique ? 'UNIQUE ' : ''}INDEX without CONCURRENTLY acquires a SHARE lock on ${tableName} for the entire index build, blocking every INSERT, UPDATE, and DELETE until completion.`,
-          recommendation: `Use CREATE ${isUnique ? 'UNIQUE ' : ''}INDEX CONCURRENTLY IF NOT EXISTS outside a transaction block (SHARE UPDATE EXCLUSIVE allows concurrent reads and writes).`,
-          pgVersionNotes: `PostgreSQL ${pgVersion} CREATE INDEX CONCURRENTLY uses SHARE UPDATE EXCLUSIVE across two table scans without blocking DML.`,
+          requiresManualDbaReview: isPartitionedParent,
+          autoRewritable: !isPartitionedParent,
+          explanation: isPartitionedParent
+            ? `CREATE INDEX on partitioned parent ${tableName} locks all partitions under SHARE, and PostgreSQL forbids CREATE INDEX CONCURRENTLY directly on partitioned tables (SQLSTATE 0A000).`
+            : `CREATE ${isUnique ? 'UNIQUE ' : ''}INDEX without CONCURRENTLY acquires a SHARE lock on ${tableName} for the entire index build, blocking every INSERT, UPDATE, and DELETE until completion.`,
+          recommendation: isPartitionedParent
+            ? `Create an invalid parent index via CREATE INDEX ON ONLY ${tableSqlName}, build indexes CONCURRENTLY on each leaf partition, then attach via ALTER INDEX ... ATTACH PARTITION.`
+            : `Use CREATE ${isUnique ? 'UNIQUE ' : ''}INDEX CONCURRENTLY IF NOT EXISTS outside a transaction block (SHARE UPDATE EXCLUSIVE allows concurrent reads and writes).`,
+          pgVersionNotes: `PostgreSQL ${pgVersion} ${isPartitionedParent ? 'rejects CREATE INDEX CONCURRENTLY on partitioned parent tables (SQLSTATE 0A000).' : 'CREATE INDEX CONCURRENTLY uses SHARE UPDATE EXCLUSIVE across two table scans without blocking DML.'}`,
         });
       } else {
         // Already CONCURRENTLY outside tx: record lock & preserve in non-tx Expand section
@@ -624,6 +695,8 @@ export function analyzeMigration(
           sql: `${stmt.rawSql.replace(/;?\s*$/, '')};`,
           runInTransaction: false,
           lockLevel: 'SHARE UPDATE EXCLUSIVE',
+          tableName,
+          stmtIndex: stmt.index,
         });
       }
       continue;
@@ -1009,10 +1082,21 @@ export function analyzeMigration(
         continue;
       }
 
+      if (inTransaction) sawDdlInCurrentTx = true;
       const tableName = tableRef.fullName;
       const tableSqlName = tableRef.sqlName;
       const tableMeta = ensureTable(catalog, tableName, tableSqlName);
       const actions = splitTopLevelCommas(tokens.slice(tableRef.nextIndex));
+
+      // Pre-apply any DROP CONSTRAINT in this same ALTER TABLE before evaluating SET NOT NULL
+      // because PostgreSQL excludes constraints dropped by the same command from NOT NULL proof.
+      for (const act of actions) {
+        if (act[0]?.upper === 'DROP' && act[1]?.upper === 'CONSTRAINT') {
+          let dcIdx = 2;
+          if (act[dcIdx]?.upper === 'IF' && act[dcIdx + 1]?.upper === 'EXISTS') dcIdx += 2;
+          if (act[dcIdx]) dropCheckConstraintFromTable(tableMeta, act[dcIdx].value);
+        }
+      }
 
       for (const action of actions) {
         if (action.length === 0) continue;
@@ -1036,7 +1120,9 @@ export function analyzeMigration(
         // 10b. DROP COLUMN
         if (a0 === 'DROP' && (a1 === 'COLUMN' || (a1 !== 'CONSTRAINT' && a1 !== 'DEFAULT'))) {
           let cIdx = a1 === 'COLUMN' ? 2 : 1;
+          let dropIfExists = false;
           if (action[cIdx]?.upper === 'IF' && action[cIdx + 1]?.upper === 'EXISTS') {
+            dropIfExists = true;
             cIdx += 2;
           }
           const colTok = action[cIdx];
@@ -1059,6 +1145,8 @@ export function analyzeMigration(
             columnName: colName,
             columnSqlName: colSqlName,
             dropCascade: hasCascade,
+            dropIfExists,
+            stmtIndex: stmt.index,
             lineStart: stmt.lineStart,
             lineEnd: stmt.lineEnd,
             sqlSnippet: actionSql,
@@ -1125,6 +1213,9 @@ export function analyzeMigration(
               columnName: oldCol,
               columnSqlName: oldColSql,
               newDataType: newColSql,
+              wasNotNull: colMeta?.nullable === false,
+              defaultExpression: colMeta?.defaultSql,
+              stmtIndex: stmt.index,
               lineStart: stmt.lineStart,
               lineEnd: stmt.lineEnd,
               sqlSnippet: actionSql,
@@ -1410,6 +1501,7 @@ export function analyzeMigration(
             const fkDefinitionSql = tokensToSql(action.slice(actCursor));
 
             if (!hasNotValid) {
+              const isPartitionedRef = Boolean(tableMeta.isPartitioned);
               pushFinding({
                 ruleCode: 'PG_LOCK_FK_WITHOUT_NOT_VALID',
                 title: `ADD FOREIGN KEY ${tableName}.${fromCol} -> ${targetTable} locks both tables`,
@@ -1424,17 +1516,22 @@ export function analyzeMigration(
                 fkTargetTable: targetTable,
                 fkTargetColumn: targetCol,
                 fkDefinitionSql,
+                stmtIndex: stmt.index,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
                 tableRewrite: false,
                 fullTableScan: true,
                 rollingDeployBreak: false,
-                requiresManualDbaReview: false,
-                autoRewritable: true,
-                explanation: `Adding foreign key ${cname} without NOT VALID acquires SHARE ROW EXCLUSIVE on BOTH ${tableName} AND ${targetTable} while scanning ${tableName}, blocking all writes on both tables simultaneously.`,
-                recommendation: `Phase 1: ADD CONSTRAINT ${cnameSql} ${fkDefinitionSql} NOT VALID (brief lock, no scan). Phase 3: ALTER TABLE ${tableSqlName} VALIDATE CONSTRAINT ${cnameSql} (SHARE UPDATE EXCLUSIVE).`,
-                pgVersionNotes: `PostgreSQL ${pgVersion} acquires SHARE ROW EXCLUSIVE on both referencing and referenced tables during ADD FOREIGN KEY, and drops validation to SHARE UPDATE EXCLUSIVE when split via NOT VALID + VALIDATE CONSTRAINT.`,
+                requiresManualDbaReview: isPartitionedRef,
+                autoRewritable: !isPartitionedRef,
+                explanation: isPartitionedRef
+                  ? `Adding foreign key ${cname} on partitioned table ${tableName} locks both tables, and PostgreSQL forbids ADD CONSTRAINT ... FOREIGN KEY ... NOT VALID on partitioned tables (SQLSTATE 42809).`
+                  : `Adding foreign key ${cname} without NOT VALID acquires SHARE ROW EXCLUSIVE on BOTH ${tableName} AND ${targetTable} while scanning ${tableName}, blocking all writes on both tables simultaneously.`,
+                recommendation: isPartitionedRef
+                  ? `Add NOT VALID foreign keys per leaf partition or schedule a brief lock_timeout-guarded maintenance window on partitioned table ${tableName}.`
+                  : `Phase 1: ADD CONSTRAINT ${cnameSql} ${fkDefinitionSql} NOT VALID (brief lock, no scan). Phase 3: ALTER TABLE ${tableSqlName} VALIDATE CONSTRAINT ${cnameSql} (SHARE UPDATE EXCLUSIVE).`,
+                pgVersionNotes: `PostgreSQL ${pgVersion} ${isPartitionedRef ? 'rejects NOT VALID foreign keys on partitioned tables (SQLSTATE 42809).' : 'acquires SHARE ROW EXCLUSIVE on both referencing and referenced tables during ADD FOREIGN KEY, and drops validation to SHARE UPDATE EXCLUSIVE when split via NOT VALID + VALIDATE CONSTRAINT.'}`,
               });
             } else {
               highestLock = higherLock(highestLock, 'SHARE ROW EXCLUSIVE');
@@ -1629,46 +1726,6 @@ export function analyzeMigration(
             const hasUnique = colRest.some((t) => t.upper === 'UNIQUE');
             const refIdx = colRest.findIndex((t) => t.upper === 'REFERENCES');
 
-            // SERIAL / BIGSERIAL / SMALLSERIAL / GENERATED AS IDENTITY
-            if (isSerialType || hasGeneratedIdentity) {
-              const baseInt =
-                colTypeLower === 'bigserial' || colTypeLower === 'serial8'
-                  ? 'BIGINT'
-                  : colTypeLower === 'smallserial' || colTypeLower === 'serial2'
-                    ? 'SMALLINT'
-                    : 'INTEGER';
-              const seqName = sanitizeLocalIdent(`${tableName}_${colName}_seq`);
-              const defaultExpr = `nextval('${seqName}')`;
-              pushFinding({
-                ruleCode: 'PG_LOCK_VOLATILE_DEFAULT_REWRITE',
-                title: `ADD COLUMN ${tableName}.${colName} (${colType}) expands to volatile nextval() and rewrites table`,
-                severity: 'CRITICAL',
-                lockLevel: 'ACCESS EXCLUSIVE',
-                tableName,
-                tableSqlName,
-                secondaryTables: [],
-                columnName: colName,
-                columnSqlName: colSqlName,
-                newDataType: isSerialType ? baseInt : colType,
-                defaultExpression: defaultExpr,
-                hasNotNull: true,
-                isSerialType: true,
-                sequenceName: seqName,
-                lineStart: stmt.lineStart,
-                lineEnd: stmt.lineEnd,
-                sqlSnippet: actionSql,
-                tableRewrite: true,
-                fullTableScan: true,
-                rollingDeployBreak: true,
-                requiresManualDbaReview: false,
-                autoRewritable: true,
-                explanation: `${isSerialType ? colType.toUpperCase() : 'GENERATED AS IDENTITY'} implicitly attaches a volatile sequence nextval() default and NOT NULL constraint, forcing PostgreSQL to rewrite every row of ${tableName} under ACCESS EXCLUSIVE.`,
-                recommendation: `Create sequence ${seqName}, add nullable ${colSqlName} ${isSerialType ? baseInt : colType} in Phase 1, backfill in batches in Phase 2, then validate NOT NULL and bind sequence ownership in Phase 3.`,
-                pgVersionNotes: `PostgreSQL ${pgVersion} cannot use fast defaults for SERIAL or IDENTITY columns on populated tables and rewrites the heap under ACCESS EXCLUSIVE.`,
-              });
-              continue;
-            }
-
             let defaultExpr = '';
             let defaultVol: DefaultVolatility = 'safe';
             let unknownFnName: string | undefined;
@@ -1696,7 +1753,46 @@ export function analyzeMigration(
 
             let emittedColumnFinding = false;
 
-            if (hasGeneratedStored) {
+            // SERIAL / BIGSERIAL / SMALLSERIAL / GENERATED AS IDENTITY
+            if (isSerialType || hasGeneratedIdentity) {
+              const baseInt =
+                colTypeLower === 'bigserial' || colTypeLower === 'serial8'
+                  ? 'BIGINT'
+                  : colTypeLower === 'smallserial' || colTypeLower === 'serial2'
+                    ? 'SMALLINT'
+                    : 'INTEGER';
+              const seqName = sanitizeLocalIdent(`${tableName}_${colName}_seq`);
+              const seqDefaultExpr = `nextval('${seqName}')`;
+              pushFinding({
+                ruleCode: 'PG_LOCK_VOLATILE_DEFAULT_REWRITE',
+                title: `ADD COLUMN ${tableName}.${colName} (${colType}) expands to volatile nextval() and rewrites table`,
+                severity: 'CRITICAL',
+                lockLevel: 'ACCESS EXCLUSIVE',
+                tableName,
+                tableSqlName,
+                secondaryTables: [],
+                columnName: colName,
+                columnSqlName: colSqlName,
+                newDataType: isSerialType ? baseInt : colType,
+                defaultExpression: seqDefaultExpr,
+                hasNotNull: true,
+                isSerialType: true,
+                sequenceName: seqName,
+                stmtIndex: stmt.index,
+                lineStart: stmt.lineStart,
+                lineEnd: stmt.lineEnd,
+                sqlSnippet: actionSql,
+                tableRewrite: true,
+                fullTableScan: true,
+                rollingDeployBreak: true,
+                requiresManualDbaReview: false,
+                autoRewritable: true,
+                explanation: `${isSerialType ? colType.toUpperCase() : 'GENERATED AS IDENTITY'} implicitly attaches a volatile sequence nextval() default and NOT NULL constraint, forcing PostgreSQL to rewrite every row of ${tableName} under ACCESS EXCLUSIVE.`,
+                recommendation: `Create sequence ${seqName}, add nullable ${colSqlName} ${isSerialType ? baseInt : colType} in Phase 1, backfill in batches in Phase 2, then validate NOT NULL and bind sequence ownership in Phase 3.`,
+                pgVersionNotes: `PostgreSQL ${pgVersion} cannot use fast defaults for SERIAL or IDENTITY columns on populated tables and rewrites the heap under ACCESS EXCLUSIVE.`,
+              });
+              emittedColumnFinding = true;
+            } else if (hasGeneratedStored) {
               const asIdx = colRest.findIndex((t) => t.upper === 'AS');
               const genOpen =
                 asIdx !== -1 ? colRest.findIndex((t, i) => i > asIdx && t.value === '(') : -1;
@@ -1719,16 +1815,18 @@ export function analyzeMigration(
                 newDataType: colType,
                 generatedExpression,
                 hasNotNull,
+                stmtIndex: stmt.index,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
                 tableRewrite: true,
                 fullTableScan: true,
                 rollingDeployBreak: false,
-                requiresManualDbaReview: !generatedExpression,
-                autoRewritable: Boolean(generatedExpression),
-                explanation: `Adding a STORED generated column forces PostgreSQL to rewrite the entire ${tableName} heap while holding ACCESS EXCLUSIVE.`,
-                recommendation: `Add nullable ${colSqlName} ${colType} in Phase 1, backfill via batched updates using (${generatedExpression ?? 'expression'}) in Phase 2, and keep updated via trigger or application writes.`,
+                // Replacing a STORED generated column with a plain column requires a trigger to keep values updated on future writes
+                requiresManualDbaReview: true,
+                autoRewritable: false,
+                explanation: `Adding a STORED generated column forces PostgreSQL to rewrite the entire ${tableName} heap while holding ACCESS EXCLUSIVE. Converting it to a regular column online requires a BEFORE INSERT OR UPDATE trigger so subsequent row updates stay synchronized.`,
+                recommendation: `Add nullable ${colSqlName} ${colType} plus a synchronization trigger computing (${generatedExpression ?? 'expression'}), backfill existing rows in batches, or run during a DBA-approved maintenance window.`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} requires a full-table rewrite under ACCESS EXCLUSIVE for ADD COLUMN ... GENERATED ALWAYS AS (...) STORED.`,
               });
               emittedColumnFinding = true;
@@ -2018,8 +2116,9 @@ export function analyzeMigration(
         if (a0 === 'DROP' && a1 === 'CONSTRAINT') {
           let cIdx = 2;
           if (action[cIdx]?.upper === 'IF' && action[cIdx + 1]?.upper === 'EXISTS') cIdx += 2;
-          if (action[cIdx]) {
-            dropCheckConstraintFromTable(tableMeta, action[cIdx].value);
+          const droppedName = action[cIdx] ? normalizeIdentifier(action[cIdx].value) : undefined;
+          if (droppedName) {
+            dropCheckConstraintFromTable(tableMeta, droppedName);
           }
           highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
           if (!isLockTimeoutActive()) {
@@ -2030,6 +2129,9 @@ export function analyzeMigration(
             sql: `${actionSql};`,
             runInTransaction: true,
             lockLevel: 'ACCESS EXCLUSIVE',
+            tableName,
+            dropsConstraint: droppedName,
+            stmtIndex: stmt.index,
           });
           continue;
         }
@@ -2095,34 +2197,56 @@ export function analyzeMigration(
       continue;
     }
 
-    // 12. DML statements: accurately record ROW EXCLUSIVE and warn on unbatched full-table UPDATE/DELETE
-    if (t0 === 'UPDATE' || t0 === 'DELETE' || t0 === 'INSERT') {
+    // 12. DML statements (including CTE-wrapped WITH ... UPDATE/DELETE/INSERT)
+    let dmlHead = t0;
+    let dmlHeadIdx = 0;
+    if (t0 === 'WITH') {
+      let depth = 0;
+      for (let i = 1; i < tokens.length; i++) {
+        if (tokens[i].value === '(') depth++;
+        else if (tokens[i].value === ')') depth = Math.max(0, depth - 1);
+        else if (
+          depth === 0 &&
+          (tokens[i].upper === 'UPDATE' ||
+            tokens[i].upper === 'DELETE' ||
+            tokens[i].upper === 'INSERT')
+        ) {
+          dmlHead = tokens[i].upper;
+          dmlHeadIdx = i;
+          break;
+        }
+      }
+    }
+
+    if (dmlHead === 'UPDATE' || dmlHead === 'DELETE' || dmlHead === 'INSERT') {
       highestLock = higherLock(highestLock, 'ROW EXCLUSIVE');
       const targetPos =
-        t0 === 'UPDATE'
-          ? tokens[1]?.upper === 'ONLY'
-            ? 2
-            : 1
-          : t0 === 'DELETE'
-            ? tokens[1]?.upper === 'FROM'
-              ? tokens[2]?.upper === 'ONLY'
-                ? 3
-                : 2
-              : 1
-            : tokens[1]?.upper === 'INTO'
-              ? 2
-              : 1;
+        dmlHead === 'UPDATE'
+          ? tokens[dmlHeadIdx + 1]?.upper === 'ONLY'
+            ? dmlHeadIdx + 2
+            : dmlHeadIdx + 1
+          : dmlHead === 'DELETE'
+            ? tokens[dmlHeadIdx + 1]?.upper === 'FROM'
+              ? tokens[dmlHeadIdx + 2]?.upper === 'ONLY'
+                ? dmlHeadIdx + 3
+                : dmlHeadIdx + 2
+              : dmlHeadIdx + 1
+            : tokens[dmlHeadIdx + 1]?.upper === 'INTO'
+              ? dmlHeadIdx + 2
+              : dmlHeadIdx + 1;
       const targetRef = readQualifiedName(tokens, targetPos);
-      const hasWhere = tokens.some((t) => t.upper === 'WHERE');
-      if ((t0 === 'UPDATE' || t0 === 'DELETE') && !hasWhere) {
+      const tailTokens = tokens.slice(dmlHeadIdx + 1);
+      const hasWhere = tailTokens.some((t) => t.upper === 'WHERE');
+      if ((dmlHead === 'UPDATE' || dmlHead === 'DELETE') && !hasWhere) {
         pushFinding({
           ruleCode: 'PG_DML_UNBATCHED_FULL_TABLE',
-          title: `Unbatched full-table ${t0} on ${targetRef?.fullName ?? 'table'} holds row locks across entire table`,
+          title: `Unbatched full-table ${dmlHead} on ${targetRef?.fullName ?? 'table'} holds row locks across entire table`,
           severity: 'HIGH',
           lockLevel: 'ROW EXCLUSIVE',
           tableName: targetRef?.fullName ?? null,
           tableSqlName: targetRef?.sqlName,
           secondaryTables: [],
+          stmtIndex: stmt.index,
           lineStart: stmt.lineStart,
           lineEnd: stmt.lineEnd,
           sqlSnippet: stmt.rawSql,
@@ -2131,15 +2255,40 @@ export function analyzeMigration(
           rollingDeployBreak: false,
           requiresManualDbaReview: false,
           autoRewritable: false,
-          explanation: `A single-transaction ${t0} without a WHERE clause locks every row in ${targetRef?.fullName ?? 'the table'} (ROW EXCLUSIVE + tuple locks), blocks concurrent updates, and causes massive dead-tuple bloat.`,
+          explanation: `A single-transaction ${dmlHead} without a WHERE clause locks every row in ${targetRef?.fullName ?? 'the table'} (ROW EXCLUSIVE + tuple locks), blocks concurrent updates, and causes massive dead-tuple bloat.`,
           recommendation: 'Split into 5,000-row batched updates/deletes outside a single transaction.',
           pgVersionNotes: `PostgreSQL ${pgVersion} acquires ROW EXCLUSIVE on the table and FOR NO KEY UPDATE row locks on every modified tuple until COMMIT.`,
+        });
+      } else if (t0 === 'WITH') {
+        // CTE-wrapped DML still acquires ROW EXCLUSIVE on target table; treat as non-auto-rewritable if combined with DDL
+        pushFinding({
+          ruleCode: 'PG_DML_CTE_WRITE',
+          title: `CTE-wrapped ${dmlHead} on ${targetRef?.fullName ?? 'table'} acquires ROW EXCLUSIVE`,
+          severity: 'MEDIUM',
+          lockLevel: 'ROW EXCLUSIVE',
+          tableName: targetRef?.fullName ?? null,
+          tableSqlName: targetRef?.sqlName,
+          secondaryTables: [],
+          stmtIndex: stmt.index,
+          lineStart: stmt.lineStart,
+          lineEnd: stmt.lineEnd,
+          sqlSnippet: stmt.rawSql,
+          tableRewrite: false,
+          fullTableScan: false,
+          rollingDeployBreak: false,
+          requiresManualDbaReview: false,
+          autoRewritable: false,
+          explanation: `CTE-wrapped ${dmlHead} acquires ROW EXCLUSIVE and row-level tuple locks on ${targetRef?.fullName ?? 'the target table'} until transaction commit.`,
+          recommendation: 'Ensure the CTE targets a bounded batch size (for example LIMIT 5000) to avoid long row-lock holds.',
+          pgVersionNotes: `PostgreSQL ${pgVersion} acquires ROW EXCLUSIVE on tables modified by writable CTEs.`,
         });
       }
       passthroughDdl.push({
         sql: `${stmt.rawSql.replace(/;?\s*$/, '')};`,
         runInTransaction: true,
         lockLevel: 'ROW EXCLUSIVE',
+        tableName: targetRef?.fullName ?? null,
+        stmtIndex: stmt.index,
       });
       continue;
     }
@@ -2180,6 +2329,36 @@ export function analyzeMigration(
         explanation: `LockSmith does not have a verified online rewrite rule for "${t0} ${t1}" and fails closed to manual DBA review.`,
         recommendation: 'Verify PostgreSQL lock modes in staging with pg_locks before production rollout.',
         pgVersionNotes: `PostgreSQL ${pgVersion} DDL statements outside explicit online forms can acquire ACCESS EXCLUSIVE.`,
+      });
+    }
+  }
+
+  // Check for cross-statement ordering conflict: dropping a constraint that was added earlier in the same migration
+  const addedConstraints = new Set(
+    findings
+      .filter((f) => f.constraintName && f.tableName)
+      .map((f) => `${f.tableName}:${f.constraintName}`),
+  );
+  for (const pt of passthroughDdl) {
+    if (pt.dropsConstraint && pt.tableName && addedConstraints.has(`${pt.tableName}:${pt.dropsConstraint}`)) {
+      pushFinding({
+        ruleCode: 'PG_ORDER_DEPENDENCY_CONFLICT',
+        title: `DROP CONSTRAINT ${pt.dropsConstraint} depends on constraint added earlier in the same migration`,
+        severity: 'HIGH',
+        lockLevel: 'ACCESS EXCLUSIVE',
+        tableName: pt.tableName,
+        secondaryTables: [],
+        lineStart: 1,
+        lineEnd: 1,
+        sqlSnippet: pt.sql,
+        tableRewrite: false,
+        fullTableScan: false,
+        rollingDeployBreak: false,
+        requiresManualDbaReview: true,
+        autoRewritable: false,
+        explanation: `This migration both adds and drops constraint ${pt.dropsConstraint} on ${pt.tableName}. Reordering across Expand-Contract phases would invert statement order.`,
+        recommendation: 'Split conflicting add/drop constraint operations into sequential migrations.',
+        pgVersionNotes: `PostgreSQL ${pgVersion} requires DROP CONSTRAINT to execute after the referenced constraint exists.`,
       });
     }
   }

@@ -234,31 +234,19 @@ describe('Additional PostgreSQL Edge Cases', () => {
     expect(report.plan.phases[2].runInTransaction).toBe(false);
   });
 
-  it('refuses to invent synthetic backfill values when SET NOT NULL has no schema DEFAULT, and uses declared DEFAULT when present', () => {
-    const schemaNoDefault = `CREATE TABLE orders (id BIGINT PRIMARY KEY, count_num INTEGER, ext_id UUID, is_paid BOOLEAN);`;
-    const reportNoDefault = analyzeMigration(
-      `SET lock_timeout = '2s';
-       ALTER TABLE orders ALTER COLUMN count_num SET NOT NULL;
-       ALTER TABLE orders ALTER COLUMN ext_id SET NOT NULL;
-       ALTER TABLE orders ALTER COLUMN is_paid SET NOT NULL;`,
-      { schemaSql: schemaNoDefault },
-    );
-    const backfillNoDefault = reportNoDefault.plan.phases[1].sql;
-    expect(backfillNoDefault).toContain('ACTION REQUIRED');
-    expect(backfillNoDefault).toContain('<APPROVED_VALUE>');
-    expect(backfillNoDefault).not.toContain('SET is_paid = FALSE');
-    expect(backfillNoDefault).toContain('SELECT COUNT(*) AS remaining_nulls');
-
+  it('never auto-mutates existing NULLs on SET NOT NULL even when a DEFAULT exists, emitting an explicit operator template instead', () => {
     const schemaWithDefault = `CREATE TABLE orders (id BIGINT PRIMARY KEY, count_num INTEGER DEFAULT 0, is_paid BOOLEAN DEFAULT FALSE);`;
-    const reportWithDefault = analyzeMigration(
+    const report = analyzeMigration(
       `SET lock_timeout = '2s';
        ALTER TABLE orders ALTER COLUMN count_num SET NOT NULL;
        ALTER TABLE orders ALTER COLUMN is_paid SET NOT NULL;`,
       { schemaSql: schemaWithDefault },
     );
-    const backfillWithDefault = reportWithDefault.plan.phases[1].sql;
-    expect(backfillWithDefault).toContain('SET count_num = 0');
-    expect(backfillWithDefault).toContain('SET is_paid = FALSE');
+    const backfill = report.plan.phases[1].sql;
+    expect(backfill).toContain('ACTION REQUIRED');
+    expect(backfill).toContain('SELECT COUNT(*) AS remaining_nulls');
+    // Must stay commented out until an operator explicitly approves mutating pre-existing NULL rows
+    expect(backfill).not.toMatch(/^\s*UPDATE\s+orders\b/m);
   });
 
   it('mathematically verifies postRewriteSafetyScore === 100 and postRewriteVerdict === SAFE while honestly reporting Phase 1 brief lock mode', () => {
