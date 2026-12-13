@@ -14,7 +14,6 @@ export interface VerifiedForgeContext {
   principal: string;
   userToken?: string;
   systemToken?: string;
-  rawClaims: Record<string, unknown>;
 }
 
 export interface FitAuthOptions {
@@ -35,6 +34,24 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 function asNonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function validateAtlassianApiBaseUrl(rawUrl: string): string {
+  if (!rawUrl) return '';
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'api.atlassian.com' ||
+        parsed.hostname.endsWith('.atlassian.com') ||
+        parsed.hostname.endsWith('.atlassian-dev.net'))
+    ) {
+      return parsed.toString().replace(/\/+$/, '');
+    }
+  } catch {
+    // Reject malformed URLs
+  }
+  return '';
 }
 
 export function normalizeAppAri(input: string): string {
@@ -64,7 +81,7 @@ export function createFitAuthMiddleware(options: FitAuthOptions) {
     if (!options.expectedAudiences || options.expectedAudiences.length === 0) {
       res.status(503).json({
         error: 'server_misconfigured',
-        message: 'FORGE_APP_ID or FORGE_APP_ARI must be configured to validate Forge Invocation Tokens.',
+        message: 'Forge Invocation Token audience is not configured on this server.',
       });
       return;
     }
@@ -129,10 +146,11 @@ export function createFitAuthMiddleware(options: FitAuthOptions) {
         asNonEmptyString(appClaim.installationId) ??
         asNonEmptyString(claims.installationId) ??
         cloudId;
-      const apiBaseUrl =
+      const rawApiBaseUrl =
         asNonEmptyString(appClaim.apiBaseUrl) ??
         asNonEmptyString(appClaim.apiBaseURL) ??
         (cloudId ? `https://api.atlassian.com/ex/jira/${cloudId}` : '');
+      const apiBaseUrl = validateAtlassianApiBaseUrl(rawApiBaseUrl);
       const principal =
         asNonEmptyString(claims.principal) ??
         asNonEmptyString(claims.sub) ??
@@ -142,6 +160,14 @@ export function createFitAuthMiddleware(options: FitAuthOptions) {
         res.status(401).json({
           error: 'missing_tenant_context',
           message: 'Forge Invocation Token is missing installationId/cloudId tenant context.',
+        });
+        return;
+      }
+
+      if (rawApiBaseUrl && !apiBaseUrl) {
+        res.status(401).json({
+          error: 'invalid_api_base_url',
+          message: 'Forge Invocation Token apiBaseUrl is not an allowed Atlassian API origin.',
         });
         return;
       }
@@ -157,17 +183,14 @@ export function createFitAuthMiddleware(options: FitAuthOptions) {
         principal,
         userToken,
         systemToken,
-        rawClaims: claims,
       };
 
       next();
-    } catch (error) {
+    } catch {
+      // Do not echo raw cryptographic verifier diagnostics to callers
       res.status(401).json({
         error: 'invalid_invocation_token',
-        message:
-          error instanceof Error
-            ? `FIT verification failed: ${error.message}`
-            : 'FIT verification failed.',
+        message: 'Forge Invocation Token verification failed.',
       });
     }
   };

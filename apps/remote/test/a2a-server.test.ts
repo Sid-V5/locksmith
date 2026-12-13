@@ -20,16 +20,23 @@ function createMockJiraFetch(jiraState: MockJiraState): typeof fetch {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const method = (init?.method ?? 'GET').toUpperCase();
 
-    // GET issue fields + attachments (supports both issue key SCRUM-42 and numeric ID 66454)
-    if (method === 'GET' && /\/rest\/api\/3\/issue\/(SCRUM-42|66454)\?/.test(url)) {
-      const isNumeric = url.includes('/66454?');
+    // GET issue fields + attachments (supports SCRUM-42, numeric ID 66454, and resolved PLAT-33513)
+    if (method === 'GET' && /\/rest\/api\/3\/issue\/(SCRUM-42|66454|PLAT-33513)\?/.test(url)) {
+      const authHeader =
+        init?.headers && typeof init.headers === 'object' && !Array.isArray(init.headers)
+          ? String((init.headers as Record<string, string>).Authorization ?? '')
+          : '';
+      if (authHeader === 'Bearer denied-user-token') {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const isPlat = url.includes('/66454?') || url.includes('/PLAT-33513?');
       return new Response(
         JSON.stringify({
-          id: isNumeric ? '66454' : '42000',
-          key: isNumeric ? 'PLAT-33513' : 'SCRUM-42',
+          id: isPlat ? '66454' : '42000',
+          key: isPlat ? 'PLAT-33513' : 'SCRUM-42',
           fields: {
             summary: 'Upgrade billing orders table',
-            project: { key: isNumeric ? 'PLAT' : 'SCRUM' },
+            project: { key: isPlat ? 'PLAT' : 'SCRUM' },
             description: { type: 'doc', version: 1, content: [] },
             comment: { comments: [] },
             attachment: [
@@ -203,18 +210,30 @@ describe('LockSmith A2A 1.0 JSON-RPC + SSE Server', () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it('serves /healthz and /.well-known/agent-card.json without auth', async () => {
+  it('serves /healthz with readiness and /.well-known/agent-card.json advertising Bearer JWT security', async () => {
     const healthRes = await fetch(`${baseUrl}/healthz`);
     expect(healthRes.status).toBe(200);
-    const health = (await healthRes.json()) as { status: string; configuredAudiences: number };
+    const health = (await healthRes.json()) as {
+      status: string;
+      ready: boolean;
+      configuredAudiences: number;
+    };
     expect(health.status).toBe('ok');
+    expect(health.ready).toBe(true);
     expect(health.configuredAudiences).toBe(1);
 
     const cardRes = await fetch(`${baseUrl}/.well-known/agent-card.json`);
     expect(cardRes.status).toBe(200);
-    const card = (await cardRes.json()) as { name: string; capabilities: { streaming: boolean } };
+    const card = (await cardRes.json()) as {
+      name: string;
+      capabilities: { streaming: boolean };
+      securitySchemes?: Record<string, unknown>;
+      securityRequirements?: unknown[];
+    };
     expect(card.name).toBe('LockSmith');
     expect(card.capabilities.streaming).toBe(true);
+    expect(card.securitySchemes?.forgeBearer).toBeDefined();
+    expect((card.securityRequirements ?? []).length).toBeGreaterThan(0);
   });
 
   it('rejects unauthenticated, wrong-audience, and wrong-issuer requests with 401', async () => {
@@ -672,5 +691,108 @@ describe('LockSmith A2A 1.0 JSON-RPC + SSE Server', () => {
     expect(newSubtasks).toHaveLength(3);
     expect(newSubtasks[0].key).toMatch(/^PLAT-\d+$/);
     expect((newSubtasks[0].fields.parent as { key: string }).key).toBe('PLAT-33513');
+  });
+
+  it('blocks Option A server-side on fail-closed DO $$ migrations and denies restricted users access to cached ticket tasks', async () => {
+    const token = await signFit({ installationId: 'install-gate-1', cloudId: 'cloud-gate-1' });
+    const beforeCount = jiraState.createdIssues.length;
+
+    // 1. Fail-closed DO $$ migration pauses in input-required with Option A disabled
+    const r1 = await fetch(`${baseUrl}/a2a/json-rpc`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-forge-oauth-user': 'mock-user-oauth-token',
+        'x-forge-oauth-system': 'mock-system-oauth-token',
+        'a2a-version': '1.0',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'fc-1',
+        method: 'SendStreamingMessage',
+        params: {
+          message: {
+            messageId: 'fc-m1',
+            role: 'ROLE_USER',
+            parts: [
+              { text: "```sql\nDO $$ BEGIN EXECUTE 'ALTER TABLE orders DROP COLUMN status'; END $$;\n```" },
+            ],
+          },
+        },
+      }),
+    });
+    const ev1 = parseSseJsonRpcEvents(await r1.text());
+    const taskId = (ev1[0].result as { task: { id: string } }).task.id;
+    const contextId = (ev1[0].result as { task: { contextId: string } }).task.contextId;
+    const gateMd =
+      (
+        ev1[ev1.length - 1].result as {
+          statusUpdate?: { status: { message?: { parts?: { text?: string }[] } } };
+        }
+      ).statusUpdate?.status.message?.parts?.[0]?.text ?? '';
+    expect(gateMd).toContain('disabled');
+
+    // 2. Attempting to force Option A MUST stay in TASK_STATE_INPUT_REQUIRED with zero subtasks created
+    const r2 = await fetch(`${baseUrl}/a2a/json-rpc`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-forge-oauth-user': 'mock-user-oauth-token',
+        'a2a-version': '1.0',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'fc-2',
+        method: 'SendStreamingMessage',
+        params: {
+          message: {
+            messageId: 'fc-m2',
+            taskId,
+            contextId,
+            role: 'ROLE_USER',
+            parts: [{ text: 'A' }],
+          },
+        },
+      }),
+    });
+    const ev2 = parseSseJsonRpcEvents(await r2.text());
+    const blockedStatus = (
+      ev2[ev2.length - 1].result as {
+        statusUpdate?: { status: { state: string; message?: { parts?: { text?: string }[] } } };
+      }
+    ).statusUpdate?.status;
+    expect(blockedStatus?.state).toBe('TASK_STATE_INPUT_REQUIRED');
+    expect(blockedStatus?.message?.parts?.[0]?.text).toContain('Option A Blocked');
+    expect(jiraState.createdIssues.length).toBe(beforeCount);
+
+    // 3. Same-site user denied access to SCRUM-42 (403) MUST NOT read another user's cached task
+    const tokenSameSite = await signFit({
+      installationId: 'install-tenant-a',
+      cloudId: 'cloud-a',
+      principal: 'restricted-user',
+    });
+    const propVal = jiraState.properties.get('SCRUM-42') as { taskId?: string } | undefined;
+    expect(propVal?.taskId).toBeTruthy();
+
+    const deniedGet = await fetch(`${baseUrl}/a2a/json-rpc`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${tokenSameSite}`,
+        'x-forge-oauth-user': 'denied-user-token',
+        'x-forge-oauth-system': 'mock-system-oauth-token',
+        'a2a-version': '1.0',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'sec-1',
+        method: 'GetTask',
+        params: { id: propVal!.taskId },
+      }),
+    });
+    const deniedJson = (await deniedGet.json()) as { error?: { code: number } };
+    expect(deniedJson.error).toBeDefined();
   });
 });

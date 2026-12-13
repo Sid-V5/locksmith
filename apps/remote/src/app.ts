@@ -6,7 +6,7 @@ import {
   type ServerCallContextBuilder,
   type User,
 } from '@a2a-js/sdk/server';
-import { jsonRpcHandler } from '@a2a-js/sdk/server/express';
+import { agentCardHandler, jsonRpcHandler } from '@a2a-js/sdk/server/express';
 import express, { type Express, type Request, type Response } from 'express';
 import type { JWTVerifyGetKey } from 'jose';
 import { extractJiraInvocation, LockSmithExecutor } from './executor.js';
@@ -25,6 +25,7 @@ export interface CreateLockSmithAppOptions {
   jwksUrl?: string;
   jwks?: JWTVerifyGetKey;
   publicBaseUrl?: string;
+  version?: string;
   fetchImpl?: typeof fetch;
 }
 
@@ -34,19 +35,29 @@ class ForgeTenantUser implements User {
     return true;
   }
   get userName(): string {
-    // Scope owner to installationId so teammates on the same Jira site can resume
-    // input-required tasks on shared tickets while maintaining strict cross-tenant isolation.
+    // Scope owner to installationId so authorized teammates on the same Jira site
+    // can collaborate on shared tickets while task-store enforces per-issue access.
     return this.forge.installationId;
   }
 }
 
-export function buildAgentCard(publicBaseUrl: string): AgentCard {
+export function buildAgentCard(
+  publicBaseUrl: string,
+  version = process.env.LOCKSMITH_VERSION ?? '2.2.0',
+): AgentCard {
   const normalizedBase = publicBaseUrl.replace(/\/+$/, '');
+  const bearerRequirement = [
+    {
+      schemes: {
+        forgeBearer: { list: [] },
+      },
+    },
+  ];
   return {
     name: 'LockSmith',
     description:
       'PostgreSQL 14-17 migration DDL lock-cascade auditor and zero-downtime Expand-Contract rewriter for Jira.',
-    version: '1.0.0',
+    version,
     supportedInterfaces: [
       {
         url: `${normalizedBase}/a2a/json-rpc`,
@@ -56,16 +67,28 @@ export function buildAgentCard(publicBaseUrl: string): AgentCard {
       },
     ],
     provider: {
-      organization: 'ShipFast Labs',
-      url: 'https://github.com/Sid-V5/locksmith',
+      organization: process.env.LOCKSMITH_PROVIDER_ORG ?? 'ShipFast Labs',
+      url: process.env.LOCKSMITH_PROVIDER_URL ?? 'https://github.com/Sid-V5/locksmith',
     },
     capabilities: {
       streaming: true,
       pushNotifications: false,
       extensions: [],
     },
-    securitySchemes: {},
-    securityRequirements: [],
+    securitySchemes: {
+      forgeBearer: {
+        scheme: {
+          $case: 'httpAuthSecurityScheme',
+          value: {
+            scheme: 'Bearer',
+            bearerFormat: 'JWT',
+            description:
+              'Atlassian Forge Invocation Token (RS256 JWT validated against Forge JWKS).',
+          },
+        },
+      },
+    },
+    securityRequirements: bearerRequirement,
     defaultInputModes: ['text/plain', 'text/markdown'],
     defaultOutputModes: ['text/markdown', 'text/plain'],
     skills: [
@@ -81,7 +104,7 @@ export function buildAgentCard(publicBaseUrl: string): AgentCard {
         ],
         inputModes: ['text/plain', 'text/markdown'],
         outputModes: ['text/markdown', 'text/plain'],
-        securityRequirements: [],
+        securityRequirements: bearerRequirement,
       },
     ],
     signatures: [],
@@ -98,7 +121,7 @@ export function createLockSmithApp(options: CreateLockSmithAppOptions = {}): Exp
       ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
       : 'https://locksmith-a2a.vercel.app');
 
-  const agentCard = buildAgentCard(publicBaseUrl);
+  const agentCard = buildAgentCard(publicBaseUrl, options.version);
   const taskStore = new LockSmithTaskStore({ fetchImpl: options.fetchImpl });
   const executor = new LockSmithExecutor({
     taskStore,
@@ -129,8 +152,10 @@ export function createLockSmithApp(options: CreateLockSmithAppOptions = {}): Exp
   app.get('/', (_req: Request, res: Response) => {
     res.status(200).json({
       service: 'locksmith-a2a',
+      version: agentCard.version,
       protocol: 'A2A 1.0 (JSON-RPC 2.0 + SSE)',
       status: 'ok',
+      ready: expectedAudiences.length > 0,
       endpoints: {
         a2a: '/a2a/json-rpc',
         health: '/healthz',
@@ -140,16 +165,19 @@ export function createLockSmithApp(options: CreateLockSmithAppOptions = {}): Exp
   });
 
   app.get('/healthz', (_req: Request, res: Response) => {
-    res.status(200).json({
-      status: 'ok',
+    const ready = expectedAudiences.length > 0;
+    res.status(ready ? 200 : 503).json({
+      status: ready ? 'ok' : 'degraded',
+      ready,
       configuredAudiences: expectedAudiences.length,
       timestamp: new Date().toISOString(),
     });
   });
 
-  app.get('/.well-known/agent-card.json', (_req: Request, res: Response) => {
-    res.status(200).json(agentCard);
-  });
+  app.use(
+    '/.well-known/agent-card.json',
+    agentCardHandler({ agentCardProvider: requestHandler }),
+  );
 
   app.use(
     '/a2a/json-rpc',
@@ -190,7 +218,6 @@ export function createLockSmithApp(options: CreateLockSmithAppOptions = {}): Exp
         ? extractJiraInvocation(parts).issueKey
         : undefined;
       if (method === 'SendStreamingMessage' || method === 'SubscribeToTask') {
-        // Prevent proxy buffering on SSE streams
         res.setHeader('X-Accel-Buffering', 'no');
       }
       runWithRequestScope({ forge, jsonRpcMethod: method, issueKeyHint }, () => {

@@ -8,9 +8,21 @@ export interface RawStatementSpan {
   tokens: Token[];
 }
 
+export interface LexicalIssue {
+  kind: 'unterminated_block_comment' | 'unterminated_string' | 'unterminated_dollar_quote' | 'unterminated_identifier';
+  line: number;
+  message: string;
+}
+
+export interface TokenizeResult {
+  statements: RawStatementSpan[];
+  lexicalIssues: LexicalIssue[];
+}
+
 const IDENT_START = /[A-Za-z_]/;
 const IDENT_CONT = /[A-Za-z0-9_$]/;
 const DIGIT = /[0-9]/;
+const SIMPLE_IDENT = /^[a-z_][a-z0-9_$]*$/;
 
 function matchDollarTag(sql: string, pos: number): string | null {
   if (sql[pos] !== '$') return null;
@@ -31,12 +43,41 @@ function matchDollarTag(sql: string, pos: number): string | null {
 }
 
 /**
- * Tokenizes PostgreSQL SQL into top-level semicolon-delimited statements while
- * accurately handling nested block comments, line comments, single-quoted
- * strings, escape strings, double-quoted identifiers, and dollar-quoted blocks.
+ * Formats an identifier safely for PostgreSQL SQL emission: preserves quoting
+ * whenever an identifier was quoted with mixed case, spaces, or special chars.
  */
-export function tokenizeStatements(sql: string): RawStatementSpan[] {
+export function formatTokenIdent(tok: Token): string {
+  if (tok.type === 'quoted_ident') {
+    return `"${tok.value.replace(/"/g, '""')}"`;
+  }
+  return tok.value;
+}
+
+export function quoteSqlIdent(name: string): string {
+  if (SIMPLE_IDENT.test(name)) return name;
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Sanitizes a generated local constraint/index/sequence name (no dots, bounded <= 63 bytes).
+ */
+export function sanitizeLocalIdent(raw: string): string {
+  const cleaned = raw
+    .replace(/[^A-Za-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase();
+  const base = cleaned || 'obj';
+  const prefixed = /^[0-9]/.test(base) ? `ls_${base}` : base;
+  return prefixed.slice(0, 63);
+}
+
+/**
+ * Tokenizes PostgreSQL SQL into top-level semicolon-delimited statements while
+ * detecting unterminated block comments, strings, dollar quotes, and identifiers.
+ */
+export function tokenizeSqlWithDiagnostics(sql: string): TokenizeResult {
   const statements: RawStatementSpan[] = [];
+  const lexicalIssues: LexicalIssue[] = [];
   const len = sql.length;
 
   let pos = 0;
@@ -95,6 +136,7 @@ export function tokenizeStatements(sql: string): RawStatementSpan[] {
 
     // Nested block comment /* ... */
     if (ch === '/' && sql[pos + 1] === '*') {
+      const startLine = line;
       let depth = 1;
       advance(2);
       while (pos < len && depth > 0) {
@@ -107,6 +149,13 @@ export function tokenizeStatements(sql: string): RawStatementSpan[] {
         } else {
           advance();
         }
+      }
+      if (depth > 0) {
+        lexicalIssues.push({
+          kind: 'unterminated_block_comment',
+          line: startLine,
+          message: `Unterminated /* block comment starting at line ${startLine}.`,
+        });
       }
       continue;
     }
@@ -136,6 +185,11 @@ export function tokenizeStatements(sql: string): RawStatementSpan[] {
         advance(tag.length);
         const closeIdx = sql.indexOf(tag, pos);
         if (closeIdx === -1) {
+          lexicalIssues.push({
+            kind: 'unterminated_dollar_quote',
+            line: tokenLine,
+            message: `Unterminated dollar-quoted string ${tag} starting at line ${tokenLine}.`,
+          });
           advance(len - pos);
         } else {
           advance(closeIdx - pos + tag.length);
@@ -153,12 +207,10 @@ export function tokenizeStatements(sql: string): RawStatementSpan[] {
     }
 
     // Escape string E'...' or standard single-quoted string '...'
-    if (
-      ch === "'" ||
-      ((ch === 'E' || ch === 'e') && sql[pos + 1] === "'")
-    ) {
+    if (ch === "'" || ((ch === 'E' || ch === 'e') && sql[pos + 1] === "'")) {
       const isEscape = ch === 'E' || ch === 'e';
       const start = pos;
+      let closed = false;
       if (isEscape) advance();
       advance(); // opening quote
       while (pos < len) {
@@ -172,9 +224,17 @@ export function tokenizeStatements(sql: string): RawStatementSpan[] {
             continue;
           }
           advance();
+          closed = true;
           break;
         }
         advance();
+      }
+      if (!closed) {
+        lexicalIssues.push({
+          kind: 'unterminated_string',
+          line: tokenLine,
+          message: `Unterminated string literal starting at line ${tokenLine}.`,
+        });
       }
       const value = sql.slice(start, pos);
       stmtTokens.push({
@@ -190,6 +250,7 @@ export function tokenizeStatements(sql: string): RawStatementSpan[] {
     // Double-quoted identifier "..."
     if (ch === '"') {
       const start = pos;
+      let closed = false;
       advance();
       let unquoted = '';
       while (pos < len) {
@@ -200,10 +261,18 @@ export function tokenizeStatements(sql: string): RawStatementSpan[] {
             continue;
           }
           advance();
+          closed = true;
           break;
         }
         unquoted += sql[pos];
         advance();
+      }
+      if (!closed) {
+        lexicalIssues.push({
+          kind: 'unterminated_identifier',
+          line: tokenLine,
+          message: `Unterminated quoted identifier starting at line ${tokenLine}.`,
+        });
       }
       stmtTokens.push({
         type: 'quoted_ident',
@@ -249,7 +318,7 @@ export function tokenizeStatements(sql: string): RawStatementSpan[] {
       continue;
     }
 
-    // Two-character operators (::, ||, !=, <>, <=, >=, :=, =>)
+    // Two-character operators
     const two = sql.slice(pos, pos + 2);
     if (
       two === '::' ||
@@ -287,7 +356,11 @@ export function tokenizeStatements(sql: string): RawStatementSpan[] {
     flushStatement(len, line);
   }
 
-  return statements;
+  return { statements, lexicalIssues };
+}
+
+export function tokenizeStatements(sql: string): RawStatementSpan[] {
+  return tokenizeSqlWithDiagnostics(sql).statements;
 }
 
 export function normalizeIdentifier(name: string): string {
@@ -297,7 +370,13 @@ export function normalizeIdentifier(name: string): string {
 export function readQualifiedName(
   tokens: Token[],
   startIndex: number,
-): { name: string; schema?: string; fullName: string; nextIndex: number } | null {
+): {
+  name: string;
+  schema?: string;
+  fullName: string;
+  sqlName: string;
+  nextIndex: number;
+} | null {
   if (startIndex >= tokens.length) return null;
   const first = tokens[startIndex];
   if (first.type !== 'word' && first.type !== 'quoted_ident') return null;
@@ -308,18 +387,29 @@ export function readQualifiedName(
     (tokens[startIndex + 2].type === 'word' ||
       tokens[startIndex + 2].type === 'quoted_ident')
   ) {
+    const second = tokens[startIndex + 2];
     const schema = normalizeIdentifier(first.value);
-    const name = normalizeIdentifier(tokens[startIndex + 2].value);
+    const name = normalizeIdentifier(second.value);
+    const firstSql = formatTokenIdent(first);
+    const secondSql = formatTokenIdent(second);
     return {
       schema,
       name,
       fullName: schema === 'public' ? name : `${schema}.${name}`,
+      sqlName: schema === 'public' && first.type !== 'quoted_ident'
+        ? secondSql
+        : `${firstSql}.${secondSql}`,
       nextIndex: startIndex + 3,
     };
   }
 
   const name = normalizeIdentifier(first.value);
-  return { name, fullName: name, nextIndex: startIndex + 1 };
+  return {
+    name,
+    fullName: name,
+    sqlName: formatTokenIdent(first),
+    nextIndex: startIndex + 1,
+  };
 }
 
 /**
@@ -349,15 +439,14 @@ export function splitTopLevelCommas(tokens: Token[]): Token[][] {
 }
 
 /**
- * Reconstructs readable SQL text from a slice of tokens.
+ * Reconstructs readable SQL text from a slice of tokens, preserving quoted identifiers.
  */
 export function tokensToSql(tokens: Token[]): string {
   let out = '';
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     const prev = i > 0 ? tokens[i - 1] : null;
-    const val =
-      tok.type === 'quoted_ident' ? `"${tok.value.replace(/"/g, '""')}"` : tok.value;
+    const val = formatTokenIdent(tok);
 
     const noSpaceBefore =
       tok.value === ',' ||
@@ -368,9 +457,20 @@ export function tokensToSql(tokens: Token[]): string {
       (tok.value === '(' &&
         prev !== null &&
         (prev.type === 'word' || prev.type === 'quoted_ident') &&
-        !['IN', 'USING', 'CHECK', 'VALUES', 'REFERENCES', 'ON', 'KEY', 'UNIQUE', 'AS'].includes(
-          prev.upper,
-        ));
+        ![
+          'IN',
+          'USING',
+          'CHECK',
+          'VALUES',
+          'REFERENCES',
+          'ON',
+          'KEY',
+          'UNIQUE',
+          'AS',
+          'INCLUDE',
+          'FROM',
+          'TO',
+        ].includes(prev.upper));
     const noSpaceAfterPrev =
       prev === null ||
       prev.value === '(' ||

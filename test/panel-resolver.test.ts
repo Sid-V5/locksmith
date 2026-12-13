@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { SAMPLE_PRODUCTION_OUTAGE } from '@locksmith/core';
+import { SAMPLE_DYNAMIC_DDL, SAMPLE_PRODUCTION_OUTAGE } from '@locksmith/core';
 
 const { requestJiraMock, resolverHandlers } = vi.hoisted(() => ({
   requestJiraMock: vi.fn(),
@@ -214,5 +214,92 @@ describe('Jira Issue Panel Resolver (Zero-Rovo Fallback & Live Sync)', () => {
     expect(ctx.issueKey).toBe('ENG-10');
     expect(ctx.detectedSql?.attachmentNames).toEqual(['001_migrate.sql']);
     expect(ctx.detectedSql?.migrationSql).toContain('CREATE INDEX idx_ord');
+  });
+
+  it('rejects Option A server-side on fail-closed migrations and surfaces Jira comment write errors on Option B/C', async () => {
+    requestJiraMock.mockReset();
+
+    const blockedA = (await resolverHandlers.createExpandContractSubtasks({
+      payload: {
+        migrationSql: SAMPLE_DYNAMIC_DDL.migrationSql,
+        pgVersion: 16,
+      },
+      context: {
+        cloudId: 'cloud-1',
+        extension: { issue: { key: 'ENG-10' }, project: { key: 'ENG' } },
+      },
+    })) as { ok: boolean; error?: string };
+
+    expect(blockedA.ok).toBe(false);
+    expect(blockedA.error).toContain('disabled');
+    expect(requestJiraMock).not.toHaveBeenCalled();
+
+    // Option B fails cleanly when Jira rejects the comment write
+    requestJiraMock.mockResolvedValueOnce({ ok: false, status: 403 });
+    const failedB = (await resolverHandlers.applyDecisionAction({
+      payload: {
+        decision: 'B',
+        migrationSql: SAMPLE_PRODUCTION_OUTAGE.migrationSql,
+        pgVersion: 16,
+      },
+      context: {
+        cloudId: 'cloud-1',
+        accountId: 'acc-99',
+        extension: { issue: { key: 'ENG-10' }, project: { key: 'ENG' } },
+      },
+    })) as { ok: boolean; error?: string };
+
+    expect(failedB.ok).toBe(false);
+    expect(failedB.error).toContain('HTTP 403');
+  });
+
+  it('retries only missing phases after partial sub-task creation failure without duplicating existing phases', async () => {
+    requestJiraMock.mockReset();
+    requestJiraMock
+      // Existing property has Phase 1 already created for this exact SQL
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          value: {
+            issueKey: 'ENG-10',
+            migrationSql: SAMPLE_PRODUCTION_OUTAGE.migrationSql,
+            createdSubtasks: [
+              { phaseNumber: 1, key: 'ENG-11', summary: '[LockSmith Phase 1/3] Expand' },
+            ],
+          },
+        }),
+      })
+      // createmeta
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          issueTypes: [{ id: '10005', name: 'Sub-task', subtask: true }],
+        }),
+      })
+      // Only 2 POST /issue calls (Phase 2 and Phase 3!)
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ key: 'ENG-12' }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ key: 'ENG-13' }) })
+      // load existing prop + save prop
+      .mockResolvedValueOnce({ ok: false, status: 404 })
+      .mockResolvedValueOnce({ ok: true, status: 200 });
+
+    const res = (await resolverHandlers.createExpandContractSubtasks({
+      payload: {
+        migrationSql: SAMPLE_PRODUCTION_OUTAGE.migrationSql,
+        schemaSql: SAMPLE_PRODUCTION_OUTAGE.schemaSql,
+        pgVersion: 16,
+      },
+      context: {
+        cloudId: 'cloud-1',
+        extension: { issue: { key: 'ENG-10' }, project: { key: 'ENG' } },
+      },
+    })) as { ok: boolean; createdSubtasks?: { key: string }[] };
+
+    expect(res.ok).toBe(true);
+    expect(res.createdSubtasks?.map((s) => s.key)).toEqual(['ENG-11', 'ENG-12', 'ENG-13']);
+    const postCalls = requestJiraMock.mock.calls.filter(
+      (c) => String(c[0]) === '/rest/api/3/issue' && (c[1] as { method?: string })?.method === 'POST',
+    );
+    expect(postCalls).toHaveLength(2);
   });
 });

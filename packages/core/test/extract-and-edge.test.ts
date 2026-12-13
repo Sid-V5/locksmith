@@ -226,29 +226,42 @@ describe('Additional PostgreSQL Edge Cases', () => {
       `SET lock_timeout = '2s'; ALTER TABLE orders ALTER COLUMN total_cents TYPE BIGINT;`,
       { schemaSql: schema },
     );
-    expect(report.plan.phases[0].sql).toContain(
+    expect(report.plan.phases[2].sql).toContain(
       'ADD CONSTRAINT chk_orders_total_cents_v2_not_null CHECK (total_cents_v2 IS NOT NULL) NOT VALID;',
     );
     expect(report.plan.phases[2].sql).toContain('VALIDATE CONSTRAINT chk_orders_total_cents_v2_not_null;');
     expect(report.plan.phases[2].sql).toContain('ALTER COLUMN total_cents_v2 SET NOT NULL;');
+    expect(report.plan.phases[2].runInTransaction).toBe(false);
   });
 
-  it('uses type-accurate backfill defaults in 02_backfill_batched.sql for integer, uuid, and boolean columns', () => {
-    const schema = `CREATE TABLE orders (id BIGINT PRIMARY KEY, count_num INTEGER, ext_id UUID, is_paid BOOLEAN);`;
-    const report = analyzeMigration(
+  it('refuses to invent synthetic backfill values when SET NOT NULL has no schema DEFAULT, and uses declared DEFAULT when present', () => {
+    const schemaNoDefault = `CREATE TABLE orders (id BIGINT PRIMARY KEY, count_num INTEGER, ext_id UUID, is_paid BOOLEAN);`;
+    const reportNoDefault = analyzeMigration(
       `SET lock_timeout = '2s';
        ALTER TABLE orders ALTER COLUMN count_num SET NOT NULL;
        ALTER TABLE orders ALTER COLUMN ext_id SET NOT NULL;
        ALTER TABLE orders ALTER COLUMN is_paid SET NOT NULL;`,
-      { schemaSql: schema },
+      { schemaSql: schemaNoDefault },
     );
-    const backfill = report.plan.phases[1].sql;
-    expect(backfill).toContain('COALESCE(count_num, 0)');
-    expect(backfill).toContain('COALESCE(ext_id, gen_random_uuid())');
-    expect(backfill).toContain('COALESCE(is_paid, FALSE)');
+    const backfillNoDefault = reportNoDefault.plan.phases[1].sql;
+    expect(backfillNoDefault).toContain('ACTION REQUIRED');
+    expect(backfillNoDefault).toContain('<APPROVED_VALUE>');
+    expect(backfillNoDefault).not.toContain('SET is_paid = FALSE');
+    expect(backfillNoDefault).toContain('SELECT COUNT(*) AS remaining_nulls');
+
+    const schemaWithDefault = `CREATE TABLE orders (id BIGINT PRIMARY KEY, count_num INTEGER DEFAULT 0, is_paid BOOLEAN DEFAULT FALSE);`;
+    const reportWithDefault = analyzeMigration(
+      `SET lock_timeout = '2s';
+       ALTER TABLE orders ALTER COLUMN count_num SET NOT NULL;
+       ALTER TABLE orders ALTER COLUMN is_paid SET NOT NULL;`,
+      { schemaSql: schemaWithDefault },
+    );
+    const backfillWithDefault = reportWithDefault.plan.phases[1].sql;
+    expect(backfillWithDefault).toContain('SET count_num = 0');
+    expect(backfillWithDefault).toContain('SET is_paid = FALSE');
   });
 
-  it('mathematically verifies postRewriteSafetyScore === 100 and postRewriteVerdict === SAFE for rewritable outage migrations', () => {
+  it('mathematically verifies postRewriteSafetyScore === 100 and postRewriteVerdict === SAFE while honestly reporting Phase 1 brief lock mode', () => {
     const report = analyzeMigration(
       `ALTER TABLE orders ALTER COLUMN total_cents TYPE BIGINT;
        CREATE INDEX idx_orders_status ON orders (status);`,
@@ -258,6 +271,6 @@ describe('Additional PostgreSQL Edge Cases', () => {
     expect(report.safetyScore).toBeLessThan(60);
     expect(report.postRewriteVerdict).toBe('SAFE');
     expect(report.postRewriteSafetyScore).toBe(100);
-    expect(report.postRewriteHighestLock).toBe('SHARE UPDATE EXCLUSIVE');
+    expect(report.postRewriteHighestLock).toBe('ACCESS EXCLUSIVE');
   });
 });

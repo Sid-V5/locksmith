@@ -19,3 +19,37 @@ jobs:
       - run: npm run build
       - run: npm run typecheck
       - run: npm test
+
+  pg-replay:
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        pg-version: [14, 17]
+    services:
+      postgres:
+        image: postgres:${{ matrix.pg-version }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: locksmith_ci_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build:core
+      - name: Replay generated 3-phase SQL on PostgreSQL ${{ matrix.pg-version }}
+        env:
+          DATABASE_URL: postgresql://postgres:locksmith_ci_password@127.0.0.1:5432/postgres
+          PG_VERSION: ${{ matrix.pg-version }}
+        run: node scripts/pg-replay-ci.mjs

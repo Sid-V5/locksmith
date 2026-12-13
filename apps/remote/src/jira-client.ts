@@ -5,12 +5,24 @@ import {
   extractTextFromAdf,
   type AuditReport,
   type HumanDecision,
+  type PgVersion,
 } from '@locksmith/core';
 import type { VerifiedForgeContext } from './fit-auth.js';
 
 export const ISSUE_STATE_PROPERTY_KEY = 'locksmith-a2a-state';
 const MAX_SQL_FILE_BYTES = 256 * 1024;
 const MAX_PROPERTY_BYTES = 30_000;
+
+export interface CreatedSubtaskRef {
+  phaseNumber?: number;
+  key: string;
+  summary: string;
+}
+
+export interface SubtaskCreationOutcome {
+  created: CreatedSubtaskRef[];
+  failedPhases: number[];
+}
 
 export interface PersistedIssueState {
   version: 1;
@@ -19,13 +31,14 @@ export interface PersistedIssueState {
   tenantId: string;
   issueKey: string;
   projectKey: string;
+  pgVersion?: PgVersion;
   stage: 'awaiting_sql' | 'awaiting_decision' | 'completed' | 'canceled';
   decision?: HumanDecision;
   sourceName: string;
   migrationSql: string;
   schemaSql?: string;
   report?: AuditReport;
-  createdSubtasks: { key: string; summary: string }[];
+  createdSubtasks: CreatedSubtaskRef[];
   waiverActor?: string;
   updatedAt: string;
   serializedTask?: Task;
@@ -39,10 +52,13 @@ export interface IssueSqlExtractionResult {
   schemaSql?: string;
   sourceName: string;
   attachmentsRead: string[];
+  skippedAttachments: string[];
   githubUrlsFetched: string[];
+  skippedGithubUrls: string[];
 }
 
 export interface JiraClient {
+  canAccessIssue(issueKey: string): Promise<boolean>;
   fetchIssueSqlContext(
     issueKey: string,
     extraMessageText?: string,
@@ -54,8 +70,20 @@ export interface JiraClient {
     issueKey: string,
     projectKey: string,
     report: AuditReport,
-  ): Promise<{ key: string; summary: string }[]>;
-  postIssueAuditComment(issueKey: string, heading: string, bodyText: string, sqlBlock?: string): Promise<boolean>;
+    existingSubtasks?: CreatedSubtaskRef[],
+  ): Promise<CreatedSubtaskRef[]>;
+  createExpandContractSubtasksDetailed(
+    issueKey: string,
+    projectKey: string,
+    report: AuditReport,
+    existingSubtasks?: CreatedSubtaskRef[],
+  ): Promise<SubtaskCreationOutcome>;
+  postIssueAuditComment(
+    issueKey: string,
+    heading: string,
+    bodyText: string,
+    sqlBlock?: string,
+  ): Promise<boolean>;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -94,14 +122,13 @@ function makeAdfDoc(heading: string, lines: string[], sqlBlock?: string): Record
   };
 }
 
-function trimStateForPropertyLimit(state: PersistedIssueState): PersistedIssueState {
+export function trimStateForPropertyLimit(state: PersistedIssueState): PersistedIssueState {
   const clone: PersistedIssueState = { ...state };
-  let encoded = JSON.stringify(clone);
-  if (Buffer.byteLength(encoded, 'utf8') <= MAX_PROPERTY_BYTES) {
+  if (Buffer.byteLength(JSON.stringify(clone), 'utf8') <= MAX_PROPERTY_BYTES) {
     return clone;
   }
 
-  // First trim serializedTask history/artifacts to keep compact status
+  // 1. Trim serializedTask history/artifacts
   if (clone.serializedTask) {
     clone.serializedTask = {
       ...clone.serializedTask,
@@ -109,19 +136,86 @@ function trimStateForPropertyLimit(state: PersistedIssueState): PersistedIssueSt
       artifacts: [],
     };
   }
-  encoded = JSON.stringify(clone);
-  if (Buffer.byteLength(encoded, 'utf8') <= MAX_PROPERTY_BYTES) {
+  if (Buffer.byteLength(JSON.stringify(clone), 'utf8') <= MAX_PROPERTY_BYTES) {
     return clone;
   }
 
-  // Trim raw schemaSql / migrationSql if huge
-  if (clone.schemaSql && clone.schemaSql.length > 4000) {
-    clone.schemaSql = clone.schemaSql.slice(0, 4000);
+  // 2. Omit deterministic report (recomputed from migrationSql + schemaSql on load!)
+  delete clone.report;
+  if (Buffer.byteLength(JSON.stringify(clone), 'utf8') <= MAX_PROPERTY_BYTES) {
+    return clone;
   }
-  if (clone.migrationSql.length > 6000) {
-    clone.migrationSql = clone.migrationSql.slice(0, 6000);
+
+  // 3. Trim serializedTask status message if still large
+  if (clone.serializedTask?.status?.message) {
+    clone.serializedTask = {
+      ...clone.serializedTask,
+      status: {
+        ...clone.serializedTask.status,
+        message: undefined,
+      },
+    };
+  }
+  if (Buffer.byteLength(JSON.stringify(clone), 'utf8') <= MAX_PROPERTY_BYTES) {
+    return clone;
+  }
+
+  // 4. Trim raw SQL payload bounds to guarantee <= MAX_PROPERTY_BYTES
+  if (clone.schemaSql && clone.schemaSql.length > 6000) {
+    clone.schemaSql = clone.schemaSql.slice(0, 6000);
+  }
+  if (clone.migrationSql.length > 10000) {
+    clone.migrationSql = clone.migrationSql.slice(0, 10000);
   }
   return clone;
+}
+
+function findExistingPhaseSubtask(
+  existing: CreatedSubtaskRef[],
+  phaseNumber: number,
+  expectedSummary: string,
+): CreatedSubtaskRef | undefined {
+  return existing.find(
+    (s) =>
+      s.phaseNumber === phaseNumber ||
+      s.summary === expectedSummary ||
+      s.summary.includes(`Phase ${phaseNumber}/3`),
+  );
+}
+
+async function readResponseWithByteCap(res: Response, maxBytes: number): Promise<string | null> {
+  const contentLength = Number(res.headers.get('content-length') ?? '0');
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return null;
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+      return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  const text = await res.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    return null;
+  }
+  return text;
 }
 
 export function createJiraClient(
@@ -129,15 +223,20 @@ export function createJiraClient(
   fetchImpl: typeof fetch = fetch,
 ): JiraClient {
   const baseUrl = forge.apiBaseUrl.replace(/\/+$/, '');
-  const primaryToken = forge.userToken ?? forge.systemToken ?? '';
-  const systemOrUserToken = forge.systemToken ?? forge.userToken ?? '';
+  const hasUserToken = Boolean(forge.userToken);
+  const effectiveToken = forge.userToken ?? forge.systemToken ?? '';
 
+  /**
+   * Executes an authenticated Jira REST call.
+   * When x-forge-oauth-user is present, NEVER escalates to x-forge-oauth-system on 401/403/404,
+   * preserving strict per-issue Jira authorization boundaries.
+   */
   const jiraRequest = async (
     path: string,
     init: RequestInit = {},
-    preferSystem = false,
+    tokenOverride?: string,
   ): Promise<Response | null> => {
-    const token = preferSystem ? systemOrUserToken : primaryToken;
+    const token = tokenOverride ?? effectiveToken;
     if (!baseUrl || !token) return null;
     try {
       return await fetchImpl(`${baseUrl}${path}`, {
@@ -167,10 +266,13 @@ export function createJiraClient(
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 5000);
       try {
-        const res = await fetchImpl(url, { signal: controller.signal });
+        // Disable redirects to prevent open-redirect bypass to non-allowlisted hosts
+        const res = await fetchImpl(url, {
+          signal: controller.signal,
+          redirect: 'error',
+        });
         if (!res.ok) return null;
-        const text = await res.text();
-        return text.slice(0, MAX_SQL_FILE_BYTES);
+        return await readResponseWithByteCap(res, MAX_SQL_FILE_BYTES);
       } finally {
         clearTimeout(timeout);
       }
@@ -179,7 +281,187 @@ export function createJiraClient(
     }
   };
 
+  const createExpandContractSubtasksDetailed = async (
+    issueKey: string,
+    projectKey: string,
+    report: AuditReport,
+    existingSubtasks: CreatedSubtaskRef[] = [],
+  ): Promise<SubtaskCreationOutcome> => {
+    // Hard server-side safety guard: never create subtasks for inapplicable/fail-closed plans
+    if (!report.plan.applicable || report.failClosed) {
+      return {
+        created: [...existingSubtasks],
+        failedPhases: report.plan.phases.map((p) => p.phaseNumber),
+      };
+    }
+
+    let resolvedIssueKey = issueKey;
+    let resolvedProjectKey = projectKey;
+    if (!resolvedIssueKey.includes('-') || !resolvedProjectKey || /^\d+$/.test(resolvedProjectKey)) {
+      const lookup = await jiraRequest(
+        `/rest/api/3/issue/${encodeURIComponent(issueKey)}?fields=project`,
+        { method: 'GET' },
+      );
+      if (lookup && lookup.ok) {
+        const data = asRecord(await lookup.json());
+        if (typeof data.key === 'string') resolvedIssueKey = data.key;
+        const proj = asRecord(asRecord(data.fields).project);
+        if (typeof proj.key === 'string') resolvedProjectKey = proj.key;
+      }
+    }
+    if (!resolvedProjectKey && resolvedIssueKey.includes('-')) {
+      resolvedProjectKey = resolvedIssueKey.split('-')[0];
+    }
+    if (!resolvedProjectKey) {
+      return {
+        created: [...existingSubtasks],
+        failedPhases: report.plan.phases.map((p) => p.phaseNumber),
+      };
+    }
+
+    let subtaskTypeId: string | undefined;
+    let fallbackTaskTypeId: string | undefined;
+
+    const metaRes = await jiraRequest(
+      `/rest/api/3/issue/createmeta/${encodeURIComponent(resolvedProjectKey)}/issuetypes`,
+      { method: 'GET' },
+    );
+    if (metaRes && metaRes.ok) {
+      const meta = asRecord(await metaRes.json());
+      const types = Array.isArray(meta.issueTypes)
+        ? meta.issueTypes
+        : Array.isArray(meta.values)
+          ? meta.values
+          : [];
+      for (const t of types) {
+        const rec = asRecord(t);
+        if (
+          (rec.subtask === true || rec.hierarchyLevel === -1) &&
+          typeof rec.id === 'string' &&
+          !subtaskTypeId
+        ) {
+          subtaskTypeId = rec.id;
+        }
+        if (
+          rec.subtask !== true &&
+          typeof rec.name === 'string' &&
+          rec.name.toLowerCase() === 'task' &&
+          typeof rec.id === 'string'
+        ) {
+          fallbackTaskTypeId = rec.id;
+        }
+      }
+    }
+
+    if (!subtaskTypeId) {
+      const globalTypesRes = await jiraRequest('/rest/api/3/issuetype', { method: 'GET' });
+      if (globalTypesRes && globalTypesRes.ok) {
+        const allTypes = await globalTypesRes.json();
+        if (Array.isArray(allTypes)) {
+          for (const t of allTypes) {
+            const rec = asRecord(t);
+            if (
+              (rec.subtask === true || rec.hierarchyLevel === -1) &&
+              typeof rec.id === 'string' &&
+              !subtaskTypeId
+            ) {
+              subtaskTypeId = rec.id;
+            }
+          }
+        }
+      }
+    }
+
+    const created: CreatedSubtaskRef[] = [...existingSubtasks];
+    const failedPhases: number[] = [];
+
+    for (const phase of report.plan.phases) {
+      // Per-phase idempotency: skip phases already created on an earlier attempt
+      if (findExistingPhaseSubtask(created, phase.phaseNumber, phase.subtaskSummary)) {
+        continue;
+      }
+
+      const fields: Record<string, unknown> = {
+        project: { key: resolvedProjectKey },
+        summary: phase.subtaskSummary,
+        description: makeAdfDoc(
+          `${phase.title} (${phase.filename})`,
+          [
+            phase.subtaskDescription,
+            `Deploy order: ${phase.deployOrderNote}`,
+            `Target lock level: ${phase.lockLevel} | Run in transaction: ${phase.runInTransaction ? 'Yes' : 'No (must execute outside BEGIN/COMMIT)'}`,
+            `Parent audit ticket: ${resolvedIssueKey}`,
+          ],
+          phase.sql,
+        ),
+        labels: ['locksmith', `locksmith-phase-${phase.phaseNumber}`],
+      };
+
+      if (subtaskTypeId) {
+        fields.issuetype = { id: subtaskTypeId };
+        fields.parent = { key: resolvedIssueKey };
+      } else if (fallbackTaskTypeId) {
+        fields.issuetype = { id: fallbackTaskTypeId };
+      } else {
+        fields.issuetype = { name: 'Sub-task' };
+        fields.parent = { key: resolvedIssueKey };
+      }
+
+      const createRes = await jiraRequest('/rest/api/3/issue', {
+        method: 'POST',
+        body: JSON.stringify({ fields }),
+      });
+
+      if (createRes && createRes.ok) {
+        const createdObj = asRecord(await createRes.json());
+        if (typeof createdObj.key === 'string') {
+          created.push({
+            phaseNumber: phase.phaseNumber,
+            key: createdObj.key,
+            summary: phase.subtaskSummary,
+          });
+          continue;
+        }
+      } else if (createRes && !createRes.ok && fallbackTaskTypeId && subtaskTypeId) {
+        const fallbackFields: Record<string, unknown> = {
+          ...fields,
+          issuetype: { id: fallbackTaskTypeId },
+        };
+        delete fallbackFields.parent;
+        const retryRes = await jiraRequest('/rest/api/3/issue', {
+          method: 'POST',
+          body: JSON.stringify({ fields: fallbackFields }),
+        });
+        if (retryRes && retryRes.ok) {
+          const createdObj = asRecord(await retryRes.json());
+          if (typeof createdObj.key === 'string') {
+            created.push({
+              phaseNumber: phase.phaseNumber,
+              key: createdObj.key,
+              summary: phase.subtaskSummary,
+            });
+            continue;
+          }
+        }
+      }
+
+      failedPhases.push(phase.phaseNumber);
+    }
+
+    return { created, failedPhases };
+  };
+
   return {
+    async canAccessIssue(issueKey: string): Promise<boolean> {
+      if (!hasUserToken) return true;
+      const res = await jiraRequest(
+        `/rest/api/3/issue/${encodeURIComponent(issueKey)}?fields=key`,
+        { method: 'GET' },
+        forge.userToken,
+      );
+      return Boolean(res?.ok);
+    },
+
     async fetchIssueSqlContext(
       issueKey: string,
       extraMessageText = '',
@@ -195,7 +477,9 @@ export function createJiraClient(
       let descriptionText = '';
       let commentText = '';
       const attachmentsRead: string[] = [];
+      const skippedAttachments: string[] = [];
       const githubUrlsFetched: string[] = [];
+      const skippedGithubUrls: string[] = [];
       let attachmentMigrationSql = '';
       let attachmentMigrationName = '';
       let attachmentSchemaSql = '';
@@ -217,7 +501,6 @@ export function createJiraClient(
 
         const commentObj = asRecord(fields.comment);
         const comments = Array.isArray(commentObj.comments) ? commentObj.comments : [];
-        // Read recent comments (last 5) in case developer pasted SQL in a comment
         commentText = comments
           .slice(-5)
           .map((c) => extractTextFromAdf(asRecord(c).body))
@@ -225,17 +508,27 @@ export function createJiraClient(
           .join('\n\n');
 
         const attachments = Array.isArray(fields.attachment) ? fields.attachment : [];
-        const sqlAttachments = attachments
+        const allSqlAttachments = attachments
           .map(asRecord)
           .filter(
             (att) =>
               typeof att.filename === 'string' &&
-              att.filename.toLowerCase().endsWith('.sql') &&
-              (typeof att.size !== 'number' || att.size <= MAX_SQL_FILE_BYTES),
-          )
-          .slice(0, 5);
+              att.filename.toLowerCase().endsWith('.sql'),
+          );
 
-        for (const att of sqlAttachments) {
+        const eligibleSqlAttachments: Record<string, unknown>[] = [];
+        for (const att of allSqlAttachments) {
+          const filename = String(att.filename);
+          if (typeof att.size === 'number' && att.size > MAX_SQL_FILE_BYTES) {
+            skippedAttachments.push(`${filename} (>256KB limit)`);
+          } else if (eligibleSqlAttachments.length >= 5) {
+            skippedAttachments.push(`${filename} (exceeds 5-file limit)`);
+          } else {
+            eligibleSqlAttachments.push(att);
+          }
+        }
+
+        for (const att of eligibleSqlAttachments) {
           const attId = typeof att.id === 'string' ? att.id : '';
           const filename = String(att.filename);
           if (!attId) continue;
@@ -244,7 +537,11 @@ export function createJiraClient(
             { method: 'GET', headers: { Accept: '*/*' } },
           );
           if (attRes && attRes.ok) {
-            const sqlBody = (await attRes.text()).slice(0, MAX_SQL_FILE_BYTES);
+            const sqlBody = await readResponseWithByteCap(attRes, MAX_SQL_FILE_BYTES);
+            if (sqlBody === null) {
+              skippedAttachments.push(`${filename} (>256KB limit)`);
+              continue;
+            }
             attachmentsRead.push(filename);
             if (/schema/i.test(filename) && !attachmentSchemaSql) {
               attachmentSchemaSql = sqlBody;
@@ -260,7 +557,6 @@ export function createJiraClient(
         return null;
       }
 
-      // Priority: 1. Attached .sql files -> 2. Message text SQL -> 3. Description/Comments SQL -> 4. GitHub raw SQL URLs
       const fromMessage = extractSqlFromText(extraMessageText);
       const fromIssueBody = extractSqlFromText(`${descriptionText}\n\n${commentText}`);
 
@@ -288,7 +584,10 @@ export function createJiraClient(
 
       for (const ghUrl of candidateUrls) {
         const fetched = await fetchSafeGithubSql(ghUrl);
-        if (!fetched) continue;
+        if (!fetched) {
+          skippedGithubUrls.push(ghUrl);
+          continue;
+        }
         githubUrlsFetched.push(ghUrl);
         const urlFilename = ghUrl.split('/').pop()?.split('?')[0] || 'github.sql';
         if (/schema/i.test(urlFilename) && !schemaSql) {
@@ -301,61 +600,40 @@ export function createJiraClient(
 
       return {
         issueKey: resolvedIssueKey,
-        projectKey: projectKey || (resolvedIssueKey.includes('-') ? resolvedIssueKey.split('-')[0] : ''),
+        projectKey:
+          projectKey || (resolvedIssueKey.includes('-') ? resolvedIssueKey.split('-')[0] : ''),
         summary,
         migrationSql: migrationSql.trim(),
         schemaSql: schemaSql?.trim() || undefined,
         sourceName,
         attachmentsRead,
+        skippedAttachments,
         githubUrlsFetched,
+        skippedGithubUrls,
       };
     },
 
     async saveIssueState(issueKey: string, state: PersistedIssueState): Promise<boolean> {
       const payload = trimStateForPropertyLimit(state);
+      // Enforce caller authorization: never escalate to systemToken when userToken is present and denied
       const res = await jiraRequest(
         `/rest/api/3/issue/${encodeURIComponent(issueKey)}/properties/${ISSUE_STATE_PROPERTY_KEY}`,
         {
           method: 'PUT',
           body: JSON.stringify(payload),
         },
-        false,
       );
-      if (res?.ok) return true;
-      // Fallback to system token if user token lacked write permission
-      if (forge.systemToken && forge.systemToken !== forge.userToken) {
-        const sysRes = await jiraRequest(
-          `/rest/api/3/issue/${encodeURIComponent(issueKey)}/properties/${ISSUE_STATE_PROPERTY_KEY}`,
-          {
-            method: 'PUT',
-            body: JSON.stringify(payload),
-          },
-          true,
-        );
-        return Boolean(sysRes?.ok);
-      }
-      return false;
+      return Boolean(res?.ok);
     },
 
     async loadIssueState(issueKey: string): Promise<PersistedIssueState | null> {
+      // Enforce caller authorization: never bypass 403/404 user denial via systemToken
       const res = await jiraRequest(
         `/rest/api/3/issue/${encodeURIComponent(issueKey)}/properties/${ISSUE_STATE_PROPERTY_KEY}`,
         { method: 'GET' },
-        false,
       );
-      const finalRes =
-        res && res.ok
-          ? res
-          : forge.systemToken
-            ? await jiraRequest(
-                `/rest/api/3/issue/${encodeURIComponent(issueKey)}/properties/${ISSUE_STATE_PROPERTY_KEY}`,
-                { method: 'GET' },
-                true,
-              )
-            : null;
-
-      if (!finalRes || !finalRes.ok) return null;
-      const body = asRecord(await finalRes.json());
+      if (!res || !res.ok) return null;
+      const body = asRecord(await res.json());
       const value = asRecord(body.value);
       if (typeof value.taskId !== 'string') return null;
       return value as unknown as PersistedIssueState;
@@ -363,18 +641,15 @@ export function createJiraClient(
 
     async findIssueKeyByTaskId(taskId: string): Promise<string | null> {
       if (!/^[a-zA-Z0-9_-]{4,128}$/.test(taskId)) return null;
-      const res = await jiraRequest(
-        '/rest/api/3/search/jql',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            jql: `locksmithTaskId = "${taskId}"`,
-            fields: ['summary'],
-            maxResults: 1,
-          }),
-        },
-        true,
-      );
+      // Uses userToken when present (respecting issue permissions), falling back to systemToken only when absent
+      const res = await jiraRequest('/rest/api/3/search/jql', {
+        method: 'POST',
+        body: JSON.stringify({
+          jql: `locksmithTaskId = "${taskId}"`,
+          fields: ['summary'],
+          maxResults: 1,
+        }),
+      });
       if (!res || !res.ok) return null;
       const body = asRecord(await res.json());
       const issues = Array.isArray(body.issues) ? body.issues : [];
@@ -387,142 +662,18 @@ export function createJiraClient(
       issueKey: string,
       projectKey: string,
       report: AuditReport,
-    ): Promise<{ key: string; summary: string }[]> {
-      // Ensure we have real issue key + project key even if caller passed numeric issue id
-      let resolvedIssueKey = issueKey;
-      let resolvedProjectKey = projectKey;
-      if (!resolvedIssueKey.includes('-') || !resolvedProjectKey || /^\d+$/.test(resolvedProjectKey)) {
-        const lookup = await jiraRequest(
-          `/rest/api/3/issue/${encodeURIComponent(issueKey)}?fields=project`,
-          { method: 'GET' },
-        );
-        if (lookup && lookup.ok) {
-          const data = asRecord(await lookup.json());
-          if (typeof data.key === 'string') resolvedIssueKey = data.key;
-          const proj = asRecord(asRecord(data.fields).project);
-          if (typeof proj.key === 'string') resolvedProjectKey = proj.key;
-        }
-      }
-      if (!resolvedProjectKey && resolvedIssueKey.includes('-')) {
-        resolvedProjectKey = resolvedIssueKey.split('-')[0];
-      }
-      if (!resolvedProjectKey) return [];
-
-      // Discover valid sub-task issue type dynamically for this project
-      let subtaskTypeId: string | undefined;
-      let fallbackTaskTypeId: string | undefined;
-
-      const metaRes = await jiraRequest(
-        `/rest/api/3/issue/createmeta/${encodeURIComponent(resolvedProjectKey)}/issuetypes`,
-        { method: 'GET' },
+      existingSubtasks?: CreatedSubtaskRef[],
+    ): Promise<CreatedSubtaskRef[]> {
+      const outcome = await createExpandContractSubtasksDetailed(
+        issueKey,
+        projectKey,
+        report,
+        existingSubtasks,
       );
-      if (metaRes && metaRes.ok) {
-        const meta = asRecord(await metaRes.json());
-        const types = Array.isArray(meta.issueTypes)
-          ? meta.issueTypes
-          : Array.isArray(meta.values)
-            ? meta.values
-            : [];
-        for (const t of types) {
-          const rec = asRecord(t);
-          if (
-            (rec.subtask === true || rec.hierarchyLevel === -1) &&
-            typeof rec.id === 'string' &&
-            !subtaskTypeId
-          ) {
-            subtaskTypeId = rec.id;
-          }
-          if (
-            rec.subtask !== true &&
-            typeof rec.name === 'string' &&
-            rec.name.toLowerCase() === 'task' &&
-            typeof rec.id === 'string'
-          ) {
-            fallbackTaskTypeId = rec.id;
-          }
-        }
-      }
-
-      if (!subtaskTypeId) {
-        const globalTypesRes = await jiraRequest('/rest/api/3/issuetype', { method: 'GET' });
-        if (globalTypesRes && globalTypesRes.ok) {
-          const allTypes = await globalTypesRes.json();
-          if (Array.isArray(allTypes)) {
-            for (const t of allTypes) {
-              const rec = asRecord(t);
-              if (
-                (rec.subtask === true || rec.hierarchyLevel === -1) &&
-                typeof rec.id === 'string' &&
-                !subtaskTypeId
-              ) {
-                subtaskTypeId = rec.id;
-              }
-            }
-          }
-        }
-      }
-
-      const created: { key: string; summary: string }[] = [];
-
-      for (const phase of report.plan.phases) {
-        const fields: Record<string, unknown> = {
-          project: { key: resolvedProjectKey },
-          summary: phase.subtaskSummary,
-          description: makeAdfDoc(
-            `${phase.title} (${phase.filename})`,
-            [
-              phase.subtaskDescription,
-              `Deploy order: ${phase.deployOrderNote}`,
-              `Target lock level: ${phase.lockLevel} | Run in transaction: ${phase.runInTransaction ? 'Yes' : 'No (must execute outside BEGIN/COMMIT)'}`,
-              `Parent audit ticket: ${resolvedIssueKey}`,
-            ],
-            phase.sql,
-          ),
-          labels: ['locksmith', `locksmith-phase-${phase.phaseNumber}`],
-        };
-
-        if (subtaskTypeId) {
-          fields.issuetype = { id: subtaskTypeId };
-          fields.parent = { key: resolvedIssueKey };
-        } else if (fallbackTaskTypeId) {
-          fields.issuetype = { id: fallbackTaskTypeId };
-        } else {
-          fields.issuetype = { name: 'Sub-task' };
-          fields.parent = { key: resolvedIssueKey };
-        }
-
-        const createRes = await jiraRequest('/rest/api/3/issue', {
-          method: 'POST',
-          body: JSON.stringify({ fields }),
-        });
-
-        if (createRes && createRes.ok) {
-          const createdObj = asRecord(await createRes.json());
-          if (typeof createdObj.key === 'string') {
-            created.push({ key: createdObj.key, summary: phase.subtaskSummary });
-          }
-        } else if (createRes && !createRes.ok && fallbackTaskTypeId && subtaskTypeId) {
-          // Retry without parent as standalone linked Task if project restricts sub-tasks
-          const fallbackFields: Record<string, unknown> = {
-            ...fields,
-            issuetype: { id: fallbackTaskTypeId },
-          };
-          delete fallbackFields.parent;
-          const retryRes = await jiraRequest('/rest/api/3/issue', {
-            method: 'POST',
-            body: JSON.stringify({ fields: fallbackFields }),
-          });
-          if (retryRes && retryRes.ok) {
-            const createdObj = asRecord(await retryRes.json());
-            if (typeof createdObj.key === 'string') {
-              created.push({ key: createdObj.key, summary: phase.subtaskSummary });
-            }
-          }
-        }
-      }
-
-      return created;
+      return outcome.created;
     },
+
+    createExpandContractSubtasksDetailed,
 
     async postIssueAuditComment(
       issueKey: string,

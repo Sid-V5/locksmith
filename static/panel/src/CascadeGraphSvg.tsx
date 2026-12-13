@@ -92,7 +92,34 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
     if (direct.length > 0) columns.push(direct);
     if (hop1.length > 0) columns.push(hop1);
     if (hop2Plus.length > 0) columns.push(hop2Plus);
-    if (otherSafe.length > 0) columns.push(otherSafe);
+    if (otherSafe.length > 0) {
+      if (columns.length === 0 && otherSafe.length > 2) {
+        // Topological FK depth layout when no table is directly locked (e.g. safe or dynamic DO $$)
+        const depthByTable = new Map<string, number>();
+        for (const n of otherSafe) depthByTable.set(n.table, 0);
+        for (let pass = 0; pass < otherSafe.length; pass++) {
+          for (const e of graph.edges) {
+            const parentDepth = depthByTable.get(e.toTable);
+            const childDepth = depthByTable.get(e.fromTable);
+            if (parentDepth !== undefined && childDepth !== undefined && childDepth <= parentDepth) {
+              depthByTable.set(e.fromTable, Math.min(3, parentDepth + 1));
+            }
+          }
+        }
+        const byDepth = new Map<number, CascadeNode[]>();
+        for (const n of otherSafe) {
+          const d = depthByTable.get(n.table) ?? 0;
+          const bucket = byDepth.get(d) ?? [];
+          bucket.push(n);
+          byDepth.set(d, bucket);
+        }
+        for (const d of Array.from(byDepth.keys()).sort((a, b) => a - b)) {
+          columns.push(byDepth.get(d)!);
+        }
+      } else {
+        columns.push(otherSafe);
+      }
+    }
 
     if (columns.length === 0) {
       return { positions: new Map<string, PositionedNode>(), width: 640, height: 140 };
@@ -405,7 +432,9 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
               ? activeNode.cascadeReason
               : activeNode.afterLock === 'NONE'
                 ? 'Zero lock cascade after Expand-Contract split.'
-                : `Reduced to ${activeNode.afterLock} (allows concurrent SELECT, INSERT, UPDATE, and DELETE).`}
+                : activeNode.afterLock === 'SHARE UPDATE EXCLUSIVE'
+                  ? 'Reduced to SHARE UPDATE EXCLUSIVE (allows concurrent SELECT, INSERT, UPDATE, and DELETE).'
+                  : `Retains ${activeNode.afterLock} - manual DBA review or maintenance window required.`}
           </div>
           <span
             className={`ls-pill ls-pill-${mode === 'before' ? activeNode.beforeTone : activeNode.afterTone}`}

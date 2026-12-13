@@ -1,37 +1,39 @@
 import { buildCascadeGraph } from './cascade.js';
 import { synthesizeExpandContractPlan } from './rewriter.js';
-import { buildSchemaCatalog } from './schema.js';
 import {
+  addForeignKey,
+  buildSchemaCatalog,
+  dropCheckConstraintFromTable,
+  ensureTable,
+  extractCheckNotNullColumn,
+  getColumn,
+  getTable,
+  markCheckConstraintValidated,
+} from './schema.js';
+import {
+  formatTokenIdent,
   normalizeIdentifier,
   readQualifiedName,
+  sanitizeLocalIdent,
   splitTopLevelCommas,
-  tokenizeStatements,
+  tokenizeSqlWithDiagnostics,
   tokensToSql,
 } from './tokenizer.js';
-import type {
-  AuditOptions,
-  AuditReport,
-  BlockedOperations,
-  Finding,
-  LockLevel,
-  PgVersion,
-  SchemaCatalog,
-  Severity,
-  Token,
-  Verdict,
+import {
+  LOCK_RANK,
+  type AuditOptions,
+  type AuditReport,
+  type BlockedOperations,
+  type Finding,
+  type LockLevel,
+  type PassthroughDdl,
+  type PgVersion,
+  type SchemaCatalog,
+  type Token,
+  type Verdict,
 } from './types.js';
 
-export const LOCK_RANK: Record<LockLevel, number> = {
-  NONE: 0,
-  'ACCESS SHARE': 1,
-  'ROW SHARE': 2,
-  'ROW EXCLUSIVE': 3,
-  'SHARE UPDATE EXCLUSIVE': 4,
-  SHARE: 5,
-  'SHARE ROW EXCLUSIVE': 6,
-  EXCLUSIVE: 7,
-  'ACCESS EXCLUSIVE': 8,
-};
+export { LOCK_RANK };
 
 export function blockedOpsForLock(lock: LockLevel): BlockedOperations {
   switch (lock) {
@@ -76,7 +78,7 @@ export function higherLock(a: LockLevel, b: LockLevel): LockLevel {
   return LOCK_RANK[a] >= LOCK_RANK[b] ? a : b;
 }
 
-const VOLATILE_FUNCTIONS = [
+const KNOWN_VOLATILE_FUNCTIONS = new Set([
   'GEN_RANDOM_UUID',
   'UUID_GENERATE_V4',
   'UUID_GENERATE_V1',
@@ -89,11 +91,80 @@ const VOLATILE_FUNCTIONS = [
   'SETVAL',
   'TXID_CURRENT',
   'PG_CURRENT_XACT_ID',
-];
+]);
 
-function isVolatileDefaultExpression(exprTokens: Token[]): boolean {
-  const joined = tokensToSql(exprTokens).toUpperCase();
-  return VOLATILE_FUNCTIONS.some((fn) => joined.includes(`${fn}(`));
+const KNOWN_SAFE_DEFAULT_FUNCTIONS = new Set([
+  'NOW',
+  'CURRENT_TIMESTAMP',
+  'CURRENT_DATE',
+  'CURRENT_TIME',
+  'LOCALTIME',
+  'LOCALTIMESTAMP',
+  'STATEMENT_TIMESTAMP',
+  'TRANSACTION_TIMESTAMP',
+  'COALESCE',
+  'NULLIF',
+  'LOWER',
+  'UPPER',
+  'BTRIM',
+  'LTRIM',
+  'RTRIM',
+  'TRIM',
+  'SUBSTR',
+  'SUBSTRING',
+  'CONCAT',
+  'CONCAT_WS',
+  'TO_TIMESTAMP',
+  'TO_DATE',
+  'MAKE_DATE',
+  'MAKE_TIMESTAMP',
+  'MAKE_TIMESTAMPTZ',
+  'JSONB_BUILD_OBJECT',
+  'JSON_BUILD_OBJECT',
+  'JSONB_BUILD_ARRAY',
+  'JSON_BUILD_ARRAY',
+  'ARRAY',
+  'CAST',
+  'GREATEST',
+  'LEAST',
+  'ABS',
+  'ROUND',
+  'FLOOR',
+  'CEIL',
+  'CEILING',
+  'EXTRACT',
+  'DATE_TRUNC',
+]);
+
+type DefaultVolatility = 'safe' | 'volatile' | 'unknown_function';
+
+/**
+ * Inspects AST tokens (ignoring string literals!) to classify DEFAULT expression
+ * volatility accurately in PostgreSQL 14-17.
+ */
+function classifyDefaultVolatility(exprTokens: Token[]): {
+  volatility: DefaultVolatility;
+  funcName?: string;
+} {
+  for (let i = 0; i < exprTokens.length - 1; i++) {
+    const tok = exprTokens[i];
+    const next = exprTokens[i + 1];
+    // Only inspect unquoted/quoted function calls, NEVER string literals!
+    if ((tok.type === 'word' || tok.type === 'quoted_ident') && next.value === '(') {
+      const fn = tok.upper;
+      // Skip type casts like numeric(10, 2) or varchar(50)
+      if (['NUMERIC', 'DECIMAL', 'VARCHAR', 'CHAR', 'CHARACTER', 'BIT', 'TIME', 'TIMESTAMP', 'INTERVAL'].includes(fn)) {
+        continue;
+      }
+      if (KNOWN_VOLATILE_FUNCTIONS.has(fn)) {
+        return { volatility: 'volatile', funcName: tok.value };
+      }
+      if (!KNOWN_SAFE_DEFAULT_FUNCTIONS.has(fn)) {
+        return { volatility: 'unknown_function', funcName: tok.value };
+      }
+    }
+  }
+  return { volatility: 'safe' };
 }
 
 interface ParsedTypeInfo {
@@ -133,10 +204,6 @@ function parsePgType(rawType: string): ParsedTypeInfo {
   return { base: clean };
 }
 
-/**
- * Determines whether an ALTER COLUMN TYPE change is binary-coercible without a
- * full-table rewrite in PostgreSQL 14-17.
- */
 function isBinaryCoercibleWidening(
   oldTypeRaw: string | undefined,
   newTypeRaw: string,
@@ -147,16 +214,12 @@ function isBinaryCoercibleWidening(
   const newT = parsePgType(newTypeRaw);
 
   if (oldT.base === newT.base && oldT.base === 'varchar') {
-    if (newT.length === undefined) return true; // varchar(N) -> varchar (unbounded)
+    if (newT.length === undefined) return true;
     if (oldT.length !== undefined && newT.length >= oldT.length) return true;
     return false;
   }
-  if (oldT.base === 'varchar' && newT.base === 'text') {
-    return true;
-  }
-  if (oldT.base === 'text' && newT.base === 'varchar' && newT.length === undefined) {
-    return true;
-  }
+  if (oldT.base === 'varchar' && newT.base === 'text') return true;
+  if (oldT.base === 'text' && newT.base === 'varchar' && newT.length === undefined) return true;
   if (oldT.base === 'numeric' && newT.base === 'numeric') {
     if (newT.precision === undefined) return true;
     if (
@@ -167,7 +230,12 @@ function isBinaryCoercibleWidening(
       return true;
     }
   }
-  if (oldT.base === newT.base && oldT.length === newT.length && oldT.precision === newT.precision && oldT.scale === newT.scale) {
+  if (
+    oldT.base === newT.base &&
+    oldT.length === newT.length &&
+    oldT.precision === newT.precision &&
+    oldT.scale === newT.scale
+  ) {
     return true;
   }
   return false;
@@ -185,8 +253,8 @@ function findMatchingParen(tokens: Token[], openIdx: number): number {
   return tokens.length - 1;
 }
 
-function isPositiveTimeoutSetting(tokens: Token[]): boolean {
-  // SET [LOCAL|SESSION] lock_timeout = '2s' | TO '2000ms'
+function parseTimeoutSetting(tokens: Token[]): { isLocal: boolean; isPositive: boolean } {
+  const isLocal = tokens.some((t) => t.upper === 'LOCAL');
   const valTokens = tokens.filter(
     (t) =>
       t.upper !== 'SET' &&
@@ -197,10 +265,12 @@ function isPositiveTimeoutSetting(tokens: Token[]): boolean {
       t.upper !== 'TO' &&
       t.value !== '=',
   );
-  if (valTokens.length === 0) return false;
+  if (valTokens.length === 0) return { isLocal, isPositive: false };
   const raw = valTokens[0].value.replace(/^'+|'+$/g, '').trim().toLowerCase();
-  if (raw === '0' || raw === '0ms' || raw === '0s' || raw === 'default') return false;
-  return /^\d+/.test(raw);
+  if (raw === '0' || raw === '0ms' || raw === '0s' || raw === 'default') {
+    return { isLocal, isPositive: false };
+  }
+  return { isLocal, isPositive: /^\d+/.test(raw) && !/^0+(?:ms|s|min|h|d)?$/.test(raw) };
 }
 
 function containsDynamicOrDdlInBody(body: string): boolean {
@@ -216,17 +286,27 @@ export function analyzeMigration(
 ): AuditReport {
   const pgVersion: PgVersion = options.pgVersion ?? 16;
   const sourceName = options.sourceName ?? 'migration.sql';
-  const catalog: SchemaCatalog = buildSchemaCatalog(options.schemaSql, migrationSql);
-  const statements = tokenizeStatements(migrationSql);
+  // Chronological catalog: initialize strictly from schemaSql (not future migration lines!)
+  const catalog: SchemaCatalog = buildSchemaCatalog(options.schemaSql, '');
+  const { statements, lexicalIssues } = tokenizeSqlWithDiagnostics(migrationSql);
 
   const findings: Finding[] = [];
+  const passthroughDdl: PassthroughDdl[] = [];
   let findingSeq = 1;
   const nextId = () => `F-${String(findingSeq++).padStart(3, '0')}`;
 
   let inTransaction = false;
   let hasTransactionBlock = false;
-  let hasLockTimeout = false;
-  let hasStatementTimeout = false;
+  let sessionLockTimeout = false;
+  let localLockTimeout: boolean | null = null;
+  let sessionStmtTimeout = false;
+  let localStmtTimeout: boolean | null = null;
+  let everHadLockTimeout = false;
+  let everHadStmtTimeout = false;
+
+  const isLockTimeoutActive = (): boolean =>
+    localLockTimeout !== null ? localLockTimeout : sessionLockTimeout;
+
   let highestLock: LockLevel = 'NONE';
   let sawHighRiskLockWithoutTimeout = false;
   let firstUnprotectedLockLine = 1;
@@ -234,9 +314,10 @@ export function analyzeMigration(
   const pushFinding = (finding: Omit<Finding, 'id' | 'blockedOperations'>) => {
     highestLock = higherLock(highestLock, finding.lockLevel);
     if (
-      !hasLockTimeout &&
+      !isLockTimeoutActive() &&
       LOCK_RANK[finding.lockLevel] >= LOCK_RANK['SHARE ROW EXCLUSIVE'] &&
-      finding.ruleCode !== 'PG_MISSING_LOCK_TIMEOUT'
+      finding.ruleCode !== 'PG_MISSING_LOCK_TIMEOUT' &&
+      finding.ruleCode !== 'PG_SYNTAX_UNTERMINATED_TOKEN'
     ) {
       if (!sawHighRiskLockWithoutTimeout) {
         firstUnprotectedLockLine = finding.lineStart;
@@ -250,35 +331,78 @@ export function analyzeMigration(
     });
   };
 
+  // Fail closed on lexical errors (unterminated /* comments, strings, dollar quotes)
+  for (const lex of lexicalIssues) {
+    pushFinding({
+      ruleCode: 'PG_SYNTAX_UNTERMINATED_TOKEN',
+      title: `Lexical syntax error at line ${lex.line}: ${lex.kind}`,
+      severity: 'CRITICAL',
+      lockLevel: 'NONE',
+      tableName: null,
+      secondaryTables: [],
+      lineStart: lex.line,
+      lineEnd: lex.line,
+      sqlSnippet: lex.message,
+      tableRewrite: false,
+      fullTableScan: false,
+      rollingDeployBreak: false,
+      requiresManualDbaReview: true,
+      autoRewritable: false,
+      explanation: `${lex.message} PostgreSQL rejects unterminated comments, strings, or quoted identifiers with SQLSTATE 42601.`,
+      recommendation: 'Fix the unterminated SQL syntax before deploying or re-auditing.',
+      pgVersionNotes: `PostgreSQL ${pgVersion} rejects this migration at parse time (SQLSTATE 42601).`,
+    });
+  }
+
   for (const stmt of statements) {
     const tokens = stmt.tokens;
     const t0 = tokens[0]?.upper ?? '';
     const t1 = tokens[1]?.upper ?? '';
     const t2 = tokens[2]?.upper ?? '';
 
-    // 1. Transaction control
-    if (
-      t0 === 'BEGIN' ||
-      (t0 === 'START' && t1 === 'TRANSACTION')
-    ) {
+    // 1. Transaction control (SET LOCAL expires at COMMIT / ROLLBACK!)
+    if (t0 === 'BEGIN' || (t0 === 'START' && t1 === 'TRANSACTION')) {
       inTransaction = true;
       hasTransactionBlock = true;
       continue;
     }
     if (t0 === 'COMMIT' || t0 === 'END' || t0 === 'ROLLBACK' || t0 === 'ABORT') {
       inTransaction = false;
+      localLockTimeout = null;
+      localStmtTimeout = null;
       continue;
     }
 
-    // 2. SET config guardrails
+    // 2. SET / RESET config guardrails (scoped accurately!)
     if (t0 === 'SET') {
-      const hasLock = tokens.some((t) => t.upper === 'LOCK_TIMEOUT');
-      const hasStmt = tokens.some((t) => t.upper === 'STATEMENT_TIMEOUT');
-      if (hasLock && isPositiveTimeoutSetting(tokens)) {
-        hasLockTimeout = true;
+      if (tokens.some((t) => t.upper === 'LOCK_TIMEOUT')) {
+        const parsed = parseTimeoutSetting(tokens);
+        if (parsed.isLocal) {
+          localLockTimeout = parsed.isPositive;
+        } else {
+          sessionLockTimeout = parsed.isPositive;
+        }
+        if (parsed.isPositive) everHadLockTimeout = true;
       }
-      if (hasStmt && isPositiveTimeoutSetting(tokens)) {
-        hasStatementTimeout = true;
+      if (tokens.some((t) => t.upper === 'STATEMENT_TIMEOUT')) {
+        const parsed = parseTimeoutSetting(tokens);
+        if (parsed.isLocal) {
+          localStmtTimeout = parsed.isPositive;
+        } else {
+          sessionStmtTimeout = parsed.isPositive;
+        }
+        if (parsed.isPositive) everHadStmtTimeout = true;
+      }
+      continue;
+    }
+    if (t0 === 'RESET') {
+      if (t1 === 'LOCK_TIMEOUT' || t1 === 'ALL') {
+        sessionLockTimeout = false;
+        localLockTimeout = null;
+      }
+      if (t1 === 'STATEMENT_TIMEOUT' || t1 === 'ALL') {
+        sessionStmtTimeout = false;
+        localStmtTimeout = null;
       }
       continue;
     }
@@ -337,8 +461,11 @@ export function analyzeMigration(
 
     if (
       t0 === 'CREATE' &&
-      ((t1 === 'FUNCTION' || t1 === 'PROCEDURE') ||
-        (t1 === 'OR' && t2 === 'REPLACE' && (tokens[3]?.upper === 'FUNCTION' || tokens[3]?.upper === 'PROCEDURE')))
+      (t1 === 'FUNCTION' ||
+        t1 === 'PROCEDURE' ||
+        (t1 === 'OR' &&
+          t2 === 'REPLACE' &&
+          (tokens[3]?.upper === 'FUNCTION' || tokens[3]?.upper === 'PROCEDURE')))
     ) {
       const dollarBodies = tokens
         .filter((t) => t.type === 'dollar_string' || t.type === 'string')
@@ -370,11 +497,8 @@ export function analyzeMigration(
       continue;
     }
 
-    // 5. CREATE [UNIQUE] INDEX [CONCURRENTLY]
-    if (
-      t0 === 'CREATE' &&
-      (t1 === 'INDEX' || (t1 === 'UNIQUE' && t2 === 'INDEX'))
-    ) {
+    // 5. CREATE [UNIQUE] INDEX [CONCURRENTLY] ... [USING method] (cols) [INCLUDE (...)] [WHERE ...]
+    if (t0 === 'CREATE' && (t1 === 'INDEX' || (t1 === 'UNIQUE' && t2 === 'INDEX'))) {
       const isUnique = t1 === 'UNIQUE';
       let cursor = isUnique ? 3 : 2;
       const isConcurrent = tokens[cursor]?.upper === 'CONCURRENTLY';
@@ -387,8 +511,10 @@ export function analyzeMigration(
         cursor += 3;
       }
       let indexName = '';
+      let indexSqlName = '';
       if (tokens[cursor] && tokens[cursor].upper !== 'ON') {
         indexName = normalizeIdentifier(tokens[cursor].value);
+        indexSqlName = formatTokenIdent(tokens[cursor]);
         cursor++;
       }
       const onIdx = tokens.findIndex((t, i) => i >= cursor && t.upper === 'ON');
@@ -398,9 +524,11 @@ export function analyzeMigration(
       }
       const tableRef = tablePos !== -1 ? readQualifiedName(tokens, tablePos) : null;
       const tableName = tableRef?.fullName ?? 'unknown_table';
+      const tableSqlName = tableRef?.sqlName ?? tableName;
 
       let indexCols = '';
       let indexMethod: string | undefined;
+      let indexInclude: string | undefined;
       let indexWhere: string | undefined;
       if (tableRef) {
         let afterTable = tableRef.nextIndex;
@@ -412,12 +540,23 @@ export function analyzeMigration(
         if (parenOpen !== -1) {
           const parenClose = findMatchingParen(tokens, parenOpen);
           indexCols = tokensToSql(tokens.slice(parenOpen + 1, parenClose));
-          const whereIdx = tokens.findIndex((t, i) => i > parenClose && t.upper === 'WHERE');
+          const tail = tokens.slice(parenClose + 1);
+          const incIdx = tail.findIndex((t) => t.upper === 'INCLUDE');
+          if (incIdx !== -1) {
+            const incOpen = tail.findIndex((t, i) => i > incIdx && t.value === '(');
+            if (incOpen !== -1) {
+              const incClose = findMatchingParen(tail, incOpen);
+              indexInclude = tokensToSql(tail.slice(incOpen + 1, incClose));
+            }
+          }
+          const whereIdx = tail.findIndex((t) => t.upper === 'WHERE');
           if (whereIdx !== -1) {
-            indexWhere = tokensToSql(tokens.slice(whereIdx + 1));
+            indexWhere = tokensToSql(tail.slice(whereIdx + 1));
           }
         }
       }
+
+      const fallbackIdx = sanitizeLocalIdent(`idx_${tableName}_${indexCols || 'col'}`);
 
       if (isConcurrent && inTransaction) {
         pushFinding({
@@ -426,12 +565,16 @@ export function analyzeMigration(
           severity: 'CRITICAL',
           lockLevel: 'SHARE UPDATE EXCLUSIVE',
           tableName,
+          tableSqlName,
           secondaryTables: [],
-          indexName: indexName || `idx_${tableName}_new`,
+          indexName: indexName || fallbackIdx,
+          indexSqlName: indexSqlName || fallbackIdx,
           indexColumns: indexCols,
           indexMethod,
+          indexInclude,
           indexWhere,
           indexUnique: isUnique,
+          concurrentStmtKind: 'CREATE_INDEX',
           lineStart: stmt.lineStart,
           lineEnd: stmt.lineEnd,
           sqlSnippet: stmt.rawSql,
@@ -453,10 +596,13 @@ export function analyzeMigration(
           severity: 'CRITICAL',
           lockLevel: 'SHARE',
           tableName,
+          tableSqlName,
           secondaryTables: [],
-          indexName: indexName || `idx_${tableName}_${indexCols.replace(/[^a-z0-9_]/gi, '_') || 'col'}`,
+          indexName: indexName || fallbackIdx,
+          indexSqlName: indexSqlName || fallbackIdx,
           indexColumns: indexCols || 'id',
           indexMethod,
+          indexInclude,
           indexWhere,
           indexUnique: isUnique,
           lineStart: stmt.lineStart,
@@ -470,6 +616,14 @@ export function analyzeMigration(
           explanation: `CREATE ${isUnique ? 'UNIQUE ' : ''}INDEX without CONCURRENTLY acquires a SHARE lock on ${tableName} for the entire index build, blocking every INSERT, UPDATE, and DELETE until completion.`,
           recommendation: `Use CREATE ${isUnique ? 'UNIQUE ' : ''}INDEX CONCURRENTLY IF NOT EXISTS outside a transaction block (SHARE UPDATE EXCLUSIVE allows concurrent reads and writes).`,
           pgVersionNotes: `PostgreSQL ${pgVersion} CREATE INDEX CONCURRENTLY uses SHARE UPDATE EXCLUSIVE across two table scans without blocking DML.`,
+        });
+      } else {
+        // Already CONCURRENTLY outside tx: record lock & preserve in non-tx Expand section
+        highestLock = higherLock(highestLock, 'SHARE UPDATE EXCLUSIVE');
+        passthroughDdl.push({
+          sql: `${stmt.rawSql.replace(/;?\s*$/, '')};`,
+          runInTransaction: false,
+          lockLevel: 'SHARE UPDATE EXCLUSIVE',
         });
       }
       continue;
@@ -485,6 +639,7 @@ export function analyzeMigration(
       }
       const idxRef = readQualifiedName(tokens, cursor);
       const indexName = idxRef?.fullName ?? 'unknown_index';
+      const indexSqlName = idxRef?.sqlName ?? indexName;
 
       if (isConcurrent && inTransaction) {
         pushFinding({
@@ -495,6 +650,8 @@ export function analyzeMigration(
           tableName: null,
           secondaryTables: [],
           indexName,
+          indexSqlName,
+          concurrentStmtKind: 'DROP_INDEX',
           lineStart: stmt.lineStart,
           lineEnd: stmt.lineEnd,
           sqlSnippet: stmt.rawSql,
@@ -518,6 +675,7 @@ export function analyzeMigration(
           tableName: null,
           secondaryTables: [],
           indexName,
+          indexSqlName,
           lineStart: stmt.lineStart,
           lineEnd: stmt.lineEnd,
           sqlSnippet: stmt.rawSql,
@@ -527,8 +685,15 @@ export function analyzeMigration(
           requiresManualDbaReview: false,
           autoRewritable: true,
           explanation: `DROP INDEX ${indexName} acquires ACCESS EXCLUSIVE on the parent table, blocking all reads and writes while queued.`,
-          recommendation: `Use DROP INDEX CONCURRENTLY IF EXISTS ${indexName} outside a transaction block.`,
+          recommendation: `Use DROP INDEX CONCURRENTLY IF EXISTS ${indexSqlName} outside a transaction block.`,
           pgVersionNotes: `PostgreSQL ${pgVersion} supports DROP INDEX CONCURRENTLY using SHARE UPDATE EXCLUSIVE.`,
+        });
+      } else {
+        highestLock = higherLock(highestLock, 'SHARE UPDATE EXCLUSIVE');
+        passthroughDdl.push({
+          sql: `${stmt.rawSql.replace(/;?\s*$/, '')};`,
+          runInTransaction: false,
+          lockLevel: 'SHARE UPDATE EXCLUSIVE',
         });
       }
       continue;
@@ -548,6 +713,7 @@ export function analyzeMigration(
         severity: 'CRITICAL',
         lockLevel: 'ACCESS EXCLUSIVE',
         tableName,
+        tableSqlName: tableRef?.sqlName,
         secondaryTables: [],
         lineStart: stmt.lineStart,
         lineEnd: stmt.lineEnd,
@@ -578,6 +744,7 @@ export function analyzeMigration(
         severity: 'CRITICAL',
         lockLevel: 'ACCESS EXCLUSIVE',
         tableName,
+        tableSqlName: tableRef?.sqlName,
         secondaryTables: [],
         lineStart: stmt.lineStart,
         lineEnd: stmt.lineEnd,
@@ -659,8 +826,8 @@ export function analyzeMigration(
       let refPos = targetIdx !== -1 ? targetIdx + 1 : 1;
       if (tokens[refPos]?.upper === 'CONCURRENTLY') refPos++;
       const targetRef = readQualifiedName(tokens, refPos);
-      const tableName =
-        tokens[targetIdx]?.upper === 'TABLE' ? (targetRef?.fullName ?? null) : null;
+      const isTableTarget = tokens[targetIdx]?.upper === 'TABLE';
+      const tableName = isTableTarget ? (targetRef?.fullName ?? null) : null;
 
       if (isConcurrent && inTransaction) {
         pushFinding({
@@ -670,6 +837,7 @@ export function analyzeMigration(
           lockLevel: 'SHARE UPDATE EXCLUSIVE',
           tableName,
           secondaryTables: [],
+          concurrentStmtKind: 'REINDEX',
           lineStart: stmt.lineStart,
           lineEnd: stmt.lineEnd,
           sqlSnippet: stmt.rawSql,
@@ -679,16 +847,17 @@ export function analyzeMigration(
           requiresManualDbaReview: false,
           autoRewritable: true,
           explanation:
-            'REINDEX CONCURRENTLY fails at runtime if invoked inside BEGIN...COMMIT.',
+            'REINDEX CONCURRENTLY fails at runtime (SQLSTATE 25001) if invoked inside BEGIN...COMMIT.',
           recommendation: 'Run REINDEX CONCURRENTLY outside any transaction block.',
           pgVersionNotes: `PostgreSQL ${pgVersion} forbids REINDEX CONCURRENTLY inside a transaction block.`,
         });
       } else if (!isConcurrent) {
         pushFinding({
           ruleCode: 'PG_LOCK_REINDEX_NOT_CONCURRENT',
-          title: 'Non-concurrent REINDEX blocks table reads and writes',
+          title: 'Non-concurrent REINDEX blocks table writes and indexed reads',
           severity: 'CRITICAL',
-          lockLevel: 'ACCESS EXCLUSIVE',
+          // Table heap holds SHARE (blocks all writes); index relation holds ACCESS EXCLUSIVE
+          lockLevel: isTableTarget ? 'SHARE' : 'ACCESS EXCLUSIVE',
           tableName,
           secondaryTables: [],
           lineStart: stmt.lineStart,
@@ -700,9 +869,16 @@ export function analyzeMigration(
           requiresManualDbaReview: false,
           autoRewritable: true,
           explanation:
-            'REINDEX without CONCURRENTLY acquires SHARE on the table and ACCESS EXCLUSIVE on the index, blocking writes and indexed reads.',
+            'REINDEX without CONCURRENTLY acquires SHARE on the parent table (blocking all INSERT/UPDATE/DELETE) and ACCESS EXCLUSIVE on each index being rebuilt (blocking indexed queries).',
           recommendation: 'Use REINDEX ... CONCURRENTLY outside a transaction block.',
           pgVersionNotes: `PostgreSQL ${pgVersion} supports REINDEX CONCURRENTLY with SHARE UPDATE EXCLUSIVE.`,
+        });
+      } else {
+        highestLock = higherLock(highestLock, 'SHARE UPDATE EXCLUSIVE');
+        passthroughDdl.push({
+          sql: `${stmt.rawSql.replace(/;?\s*$/, '')};`,
+          runInTransaction: false,
+          lockLevel: 'SHARE UPDATE EXCLUSIVE',
         });
       }
       continue;
@@ -715,15 +891,16 @@ export function analyzeMigration(
       const tableRef = readQualifiedName(tokens, cursor);
       const tableName = tableRef?.fullName ?? 'unknown_table';
       const upperSql = stmt.rawSql.toUpperCase();
-      const lockLevel: LockLevel = upperSql.includes('ACCESS EXCLUSIVE') || !upperSql.includes('MODE')
-        ? 'ACCESS EXCLUSIVE'
-        : upperSql.includes('SHARE ROW EXCLUSIVE')
-          ? 'SHARE ROW EXCLUSIVE'
-          : upperSql.includes('SHARE UPDATE EXCLUSIVE')
-            ? 'SHARE UPDATE EXCLUSIVE'
-            : upperSql.includes('EXCLUSIVE')
-              ? 'EXCLUSIVE'
-              : 'SHARE';
+      const lockLevel: LockLevel =
+        upperSql.includes('ACCESS EXCLUSIVE') || !upperSql.includes('MODE')
+          ? 'ACCESS EXCLUSIVE'
+          : upperSql.includes('SHARE ROW EXCLUSIVE')
+            ? 'SHARE ROW EXCLUSIVE'
+            : upperSql.includes('SHARE UPDATE EXCLUSIVE')
+              ? 'SHARE UPDATE EXCLUSIVE'
+              : upperSql.includes('EXCLUSIVE')
+                ? 'EXCLUSIVE'
+                : 'SHARE';
       pushFinding({
         ruleCode: 'PG_LOCK_EXPLICIT_LOCK_TABLE',
         title: `Explicit LOCK TABLE ${tableName} (${lockLevel})`,
@@ -741,13 +918,64 @@ export function analyzeMigration(
         autoRewritable: false,
         explanation: `Explicit LOCK TABLE acquires ${lockLevel} on ${tableName} until transaction commit.`,
         recommendation:
-          'Avoid manual LOCK TABLE in online migrations; pair any unavoidable lock with SET lock_timeout = \'2s\'.',
+          "Avoid manual LOCK TABLE in online migrations; pair any unavoidable lock with SET lock_timeout = '2s'.",
         pgVersionNotes: `PostgreSQL ${pgVersion} defaults LOCK TABLE without a mode clause to ACCESS EXCLUSIVE.`,
       });
       continue;
     }
 
-    // 9. ALTER TABLE (multi-action recursive descent)
+    // 9. CREATE TABLE (including CREATE TABLE child PARTITION OF parent!)
+    if (
+      t0 === 'CREATE' &&
+      (t1 === 'TABLE' ||
+        ((t1 === 'TEMP' || t1 === 'TEMPORARY' || t1 === 'UNLOGGED') && t2 === 'TABLE'))
+    ) {
+      // Chronologically add created table to catalog for subsequent migration statements
+      const tmpCat = buildSchemaCatalog(stmt.rawSql, '');
+      for (const [k, tbl] of Object.entries(tmpCat.tables)) {
+        catalog.tables[k] = tbl;
+      }
+      for (const fk of tmpCat.foreignKeys) {
+        addForeignKey(catalog, { ...fk, source: 'migration' });
+      }
+
+      const partOfIdx = tokens.findIndex(
+        (t, i) => t.upper === 'PARTITION' && tokens[i + 1]?.upper === 'OF',
+      );
+      if (partOfIdx !== -1) {
+        const parentRef = readQualifiedName(tokens, partOfIdx + 2);
+        const parentName = parentRef?.fullName ?? 'parent_table';
+        pushFinding({
+          ruleCode: 'PG_LOCK_CREATE_PARTITION_OF',
+          title: `CREATE TABLE ... PARTITION OF ${parentName} acquires ACCESS EXCLUSIVE on parent`,
+          severity: isLockTimeoutActive() ? 'HIGH' : 'CRITICAL',
+          lockLevel: 'ACCESS EXCLUSIVE',
+          tableName: parentName,
+          tableSqlName: parentRef?.sqlName,
+          secondaryTables: [],
+          lineStart: stmt.lineStart,
+          lineEnd: stmt.lineEnd,
+          sqlSnippet: stmt.rawSql,
+          tableRewrite: false,
+          fullTableScan: false,
+          rollingDeployBreak: false,
+          requiresManualDbaReview: false,
+          autoRewritable: false,
+          explanation: `CREATE TABLE ... PARTITION OF ${parentName} acquires ACCESS EXCLUSIVE on the existing partitioned parent table ${parentName}, blocking all reads and writes across the parent until committed.`,
+          recommendation: `Create a standalone table with matching CHECK constraint first, then attach via ALTER TABLE ${parentName} ATTACH PARTITION (SHARE UPDATE EXCLUSIVE on parent) with SET lock_timeout = '2s'.`,
+          pgVersionNotes: `PostgreSQL ${pgVersion} acquires ACCESS EXCLUSIVE on ${parentName} during CREATE TABLE ... PARTITION OF, whereas ATTACH PARTITION lowers the parent lock to SHARE UPDATE EXCLUSIVE.`,
+        });
+      } else {
+        passthroughDdl.push({
+          sql: `${stmt.rawSql.replace(/;?\s*$/, '')};`,
+          runInTransaction: true,
+          lockLevel: 'NONE',
+        });
+      }
+      continue;
+    }
+
+    // 10. ALTER TABLE (multi-action recursive descent with chronological catalog updates)
     if (t0 === 'ALTER' && t1 === 'TABLE') {
       let cursor = 2;
       if (tokens[cursor]?.upper === 'IF' && tokens[cursor + 1]?.upper === 'EXISTS') {
@@ -782,61 +1010,73 @@ export function analyzeMigration(
       }
 
       const tableName = tableRef.fullName;
-      const tableMeta = catalog.tables[tableName];
+      const tableSqlName = tableRef.sqlName;
+      const tableMeta = ensureTable(catalog, tableName, tableSqlName);
       const actions = splitTopLevelCommas(tokens.slice(tableRef.nextIndex));
 
       for (const action of actions) {
         if (action.length === 0) continue;
         const a0 = action[0]?.upper ?? '';
         const a1 = action[1]?.upper ?? '';
-        const actionSql = `ALTER TABLE ${tableName} ${tokensToSql(action)}`;
+        const actionSql = `ALTER TABLE ${tableSqlName} ${tokensToSql(action)}`;
 
-        // 9a. VALIDATE CONSTRAINT (SAFE!)
+        // 10a. VALIDATE CONSTRAINT (SAFE + updates chronological catalog!)
         if (a0 === 'VALIDATE' && a1 === 'CONSTRAINT') {
           const constraintName = action[2] ? normalizeIdentifier(action[2].value) : 'constraint';
+          markCheckConstraintValidated(tableMeta, constraintName);
           highestLock = higherLock(highestLock, 'SHARE UPDATE EXCLUSIVE');
-          // Explicitly safe; no negative finding needed, just track lock level
-          void constraintName;
+          passthroughDdl.push({
+            sql: `${actionSql};`,
+            runInTransaction: true,
+            lockLevel: 'SHARE UPDATE EXCLUSIVE',
+          });
           continue;
         }
 
-        // 9b. DROP COLUMN
-        if (
-          a0 === 'DROP' &&
-          (a1 === 'COLUMN' ||
-            (a1 !== 'CONSTRAINT' && a1 !== 'DEFAULT'))
-        ) {
+        // 10b. DROP COLUMN
+        if (a0 === 'DROP' && (a1 === 'COLUMN' || (a1 !== 'CONSTRAINT' && a1 !== 'DEFAULT'))) {
           let cIdx = a1 === 'COLUMN' ? 2 : 1;
           if (action[cIdx]?.upper === 'IF' && action[cIdx + 1]?.upper === 'EXISTS') {
             cIdx += 2;
           }
-          const colName = action[cIdx] ? normalizeIdentifier(action[cIdx].value) : 'unknown_column';
+          const colTok = action[cIdx];
+          const colName = colTok ? normalizeIdentifier(colTok.value) : 'unknown_column';
+          const colSqlName = colTok ? formatTokenIdent(colTok) : colName;
           const hasCascade = action.some((t) => t.upper === 'CASCADE');
+          const colMeta = getColumn(tableMeta, colName);
+          const isPkCol = Boolean(
+            colMeta?.isPrimaryKey || tableMeta.primaryKeyColumns.includes(colName),
+          );
+
           pushFinding({
             ruleCode: 'PG_ROLLING_DEPLOY_DROP_COLUMN',
             title: `DROP COLUMN ${tableName}.${colName} breaks old application code`,
             severity: 'CRITICAL',
             lockLevel: 'ACCESS EXCLUSIVE',
             tableName,
+            tableSqlName,
             secondaryTables: [],
             columnName: colName,
+            columnSqlName: colSqlName,
+            dropCascade: hasCascade,
             lineStart: stmt.lineStart,
             lineEnd: stmt.lineEnd,
             sqlSnippet: actionSql,
             tableRewrite: false,
             fullTableScan: false,
             rollingDeployBreak: true,
-            requiresManualDbaReview: false,
-            autoRewritable: true,
-            explanation: `Dropping ${tableName}.${colName} acquires ACCESS EXCLUSIVE and immediately breaks running N-1 application pods executing SELECT * or referencing ${colName}.${hasCascade ? ' CASCADE will also drop dependent views and constraints.' : ''}`,
-            recommendation:
-              'Remove all application references to the column in an earlier deploy, drop NOT NULL if needed, then defer DROP COLUMN to Phase 3 (Contract) with SET lock_timeout.',
+            requiresManualDbaReview: isPkCol,
+            autoRewritable: !isPkCol,
+            explanation: `Dropping ${tableName}.${colName} acquires ACCESS EXCLUSIVE and immediately breaks running N-1 application pods executing SELECT * or referencing ${colName}.${hasCascade ? ' CASCADE will also drop dependent views and constraints.' : ''}${isPkCol ? ' Column is part of the PRIMARY KEY and cannot have NOT NULL dropped safely without PK redesign.' : ''}`,
+            recommendation: isPkCol
+              ? 'Redesign and swap the PRIMARY KEY before dropping this column; requires manual DBA review.'
+              : 'Remove all application references to the column in an earlier deploy, drop NOT NULL if needed, then defer DROP COLUMN to Phase 3 (Contract) with SET lock_timeout.',
             pgVersionNotes: `PostgreSQL ${pgVersion} marks dropped columns invisible in pg_attribute (metadata-only), but still requires ACCESS EXCLUSIVE and breaks active N-1 SQL queries.`,
           });
           continue;
         }
 
-        // 9c. RENAME COLUMN or RENAME TO table
+        // 10c. RENAME COLUMN or RENAME TO table
         if (a0 === 'RENAME') {
           if (a1 === 'TO') {
             const newName = action[2] ? normalizeIdentifier(action[2].value) : 'new_table';
@@ -846,6 +1086,7 @@ export function analyzeMigration(
               severity: 'CRITICAL',
               lockLevel: 'ACCESS EXCLUSIVE',
               tableName,
+              tableSqlName,
               secondaryTables: [],
               lineStart: stmt.lineStart,
               lineEnd: stmt.lineEnd,
@@ -861,48 +1102,60 @@ export function analyzeMigration(
               pgVersionNotes: `PostgreSQL ${pgVersion} RENAME TABLE requires ACCESS EXCLUSIVE.`,
             });
           } else {
-            let cIdx = a1 === 'COLUMN' ? 2 : 1;
-            const oldCol = action[cIdx] ? normalizeIdentifier(action[cIdx].value) : 'old_col';
+            const cIdx = a1 === 'COLUMN' ? 2 : 1;
+            const oldColTok = action[cIdx];
+            const oldCol = oldColTok ? normalizeIdentifier(oldColTok.value) : 'old_col';
+            const oldColSql = oldColTok ? formatTokenIdent(oldColTok) : oldCol;
             const toIdx = action.findIndex((t, i) => i > cIdx && t.upper === 'TO');
-            const newCol =
-              toIdx !== -1 && action[toIdx + 1]
-                ? normalizeIdentifier(action[toIdx + 1].value)
-                : 'new_col';
+            const newColTok = toIdx !== -1 ? action[toIdx + 1] : undefined;
+            const newCol = newColTok ? normalizeIdentifier(newColTok.value) : 'new_col';
+            const newColSql = newColTok ? formatTokenIdent(newColTok) : newCol;
+            const colMeta = getColumn(tableMeta, oldCol);
+            const isPkCol = Boolean(
+              colMeta?.isPrimaryKey || tableMeta.primaryKeyColumns.includes(oldCol),
+            );
             pushFinding({
               ruleCode: 'PG_ROLLING_DEPLOY_RENAME',
               title: `RENAME COLUMN ${tableName}.${oldCol} -> ${newCol} breaks rolling deploys`,
               severity: 'CRITICAL',
               lockLevel: 'ACCESS EXCLUSIVE',
               tableName,
+              tableSqlName,
               secondaryTables: [],
               columnName: oldCol,
-              newDataType: newCol,
+              columnSqlName: oldColSql,
+              newDataType: newColSql,
               lineStart: stmt.lineStart,
               lineEnd: stmt.lineEnd,
               sqlSnippet: actionSql,
               tableRewrite: false,
               fullTableScan: false,
               rollingDeployBreak: true,
-              requiresManualDbaReview: false,
-              autoRewritable: true,
-              explanation: `Renaming ${tableName}.${oldCol} to ${newCol} acquires ACCESS EXCLUSIVE and immediately breaks running N-1 pods reading or writing ${oldCol}.`,
-              recommendation: `Use Expand-Contract: add nullable ${newCol} in Phase 1, backfill and dual-write in Phase 2, switch reads, then drop ${oldCol} in Phase 3.`,
+              requiresManualDbaReview: isPkCol,
+              autoRewritable: !isPkCol,
+              explanation: `Renaming ${tableName}.${oldCol} to ${newCol} acquires ACCESS EXCLUSIVE and immediately breaks running N-1 pods reading or writing ${oldCol}.${isPkCol ? ' Column is part of the PRIMARY KEY and requires manual DBA coordination.' : ''}`,
+              recommendation: isPkCol
+                ? 'Coordinate a planned PRIMARY KEY rename/swap with DBA supervision.'
+                : `Use Expand-Contract: add nullable ${newCol} in Phase 1, backfill and dual-write in Phase 2, switch reads, then drop ${oldCol} in Phase 3.`,
               pgVersionNotes: `PostgreSQL ${pgVersion} RENAME COLUMN acquires ACCESS EXCLUSIVE and invalidates cached plans referencing ${oldCol}.`,
             });
           }
           continue;
         }
 
-        // 9d. ALTER [COLUMN] col ...
+        // 10d. ALTER [COLUMN] col ...
         if (a0 === 'ALTER') {
-          let cIdx = a1 === 'COLUMN' ? 2 : 1;
-          const colName = action[cIdx] ? normalizeIdentifier(action[cIdx].value) : 'unknown_col';
+          const cIdx = a1 === 'COLUMN' ? 2 : 1;
+          const colTok = action[cIdx];
+          const colName = colTok ? normalizeIdentifier(colTok.value) : 'unknown_col';
+          const colSqlName = colTok ? formatTokenIdent(colTok) : colName;
           const rest = action.slice(cIdx + 1);
           const r0 = rest[0]?.upper ?? '';
           const r1 = rest[1]?.upper ?? '';
           const r2 = rest[2]?.upper ?? '';
+          const colMeta = getColumn(tableMeta, colName);
 
-          // ALTER COLUMN col [SET DATA] TYPE ...
+          // ALTER COLUMN col [SET DATA] TYPE ... [USING expr]
           if (r0 === 'TYPE' || (r0 === 'SET' && r1 === 'DATA' && r2 === 'TYPE')) {
             const typeStart = r0 === 'TYPE' ? 1 : 3;
             const usingIdx = rest.findIndex((t, i) => i >= typeStart && t.upper === 'USING');
@@ -914,18 +1167,22 @@ export function analyzeMigration(
                   ? collateIdx
                   : rest.length;
             const newType = tokensToSql(rest.slice(typeStart, typeEnd));
-            const oldType = tableMeta?.columns[colName]?.dataType;
+            const usingExpression =
+              usingIdx !== -1 ? tokensToSql(rest.slice(usingIdx + 1)) : undefined;
+            const oldType = colMeta?.dataType;
             const safeWidening = isBinaryCoercibleWidening(oldType, newType, usingIdx !== -1);
 
             if (safeWidening) {
               pushFinding({
                 ruleCode: 'PG_LOCK_TYPE_WIDENING_BRIEF',
                 title: `Safe type widening ${tableName}.${colName} (${oldType} -> ${newType}) still needs lock_timeout`,
-                severity: hasLockTimeout ? 'LOW' : 'MEDIUM',
+                severity: isLockTimeoutActive() ? 'LOW' : 'MEDIUM',
                 lockLevel: 'ACCESS EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [],
                 columnName: colName,
+                columnSqlName: colSqlName,
                 oldDataType: oldType,
                 newDataType: newType,
                 lineStart: stmt.lineStart,
@@ -937,31 +1194,45 @@ export function analyzeMigration(
                 requiresManualDbaReview: false,
                 autoRewritable: false,
                 explanation: `Widening ${oldType} to ${newType} avoids a table rewrite in PostgreSQL ${pgVersion}, but still acquires a brief ACCESS EXCLUSIVE lock that can queue behind long-running SELECT queries.`,
-                recommendation: `Guard with SET lock_timeout = '2s' and retry on lock timeout.`,
+                recommendation: "Guard with SET lock_timeout = '2s' and retry on lock timeout.",
                 pgVersionNotes: `PostgreSQL ${pgVersion} optimizes binary-coercible widening (${oldType} -> ${newType}) to a catalog-only update.`,
               });
+              passthroughDdl.push({
+                sql: `${actionSql};`,
+                runInTransaction: true,
+                lockLevel: 'ACCESS EXCLUSIVE',
+              });
             } else {
+              const isPkCol = Boolean(
+                colMeta?.isPrimaryKey || tableMeta.primaryKeyColumns.includes(colName),
+              );
               pushFinding({
                 ruleCode: 'PG_LOCK_ALTER_COLUMN_TYPE_REWRITE',
                 title: `ALTER COLUMN ${tableName}.${colName} TYPE ${newType} forces full-table rewrite`,
                 severity: 'CRITICAL',
                 lockLevel: 'ACCESS EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [],
                 columnName: colName,
+                columnSqlName: colSqlName,
                 oldDataType: oldType,
                 newDataType: newType,
-                wasNotNull: tableMeta?.columns[colName]?.nullable === false,
+                usingExpression,
+                wasNotNull: colMeta?.nullable === false,
+                defaultExpression: colMeta?.defaultSql,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
                 tableRewrite: true,
                 fullTableScan: true,
                 rollingDeployBreak: true,
-                requiresManualDbaReview: false,
-                autoRewritable: true,
-                explanation: `Changing ${tableName}.${colName}${oldType ? ` from ${oldType}` : ''} to ${newType} rewrites the entire heap and rebuilds all indexes on ${tableName} while holding ACCESS EXCLUSIVE, causing total read/write downtime and breaking N-1 pods expecting the previous type.`,
-                recommendation: `Expand-Contract: add nullable shadow column ${colName}_v2 ${newType} in Phase 1, backfill in keyset batches with dual-write in Phase 2, then swap and drop legacy column in Phase 3.`,
+                requiresManualDbaReview: isPkCol,
+                autoRewritable: !isPkCol,
+                explanation: `Changing ${tableName}.${colName}${oldType ? ` from ${oldType}` : ''} to ${newType}${usingExpression ? ` USING ${usingExpression}` : ''} rewrites the entire heap and rebuilds all indexes on ${tableName} while holding ACCESS EXCLUSIVE, causing total read/write downtime and breaking N-1 pods expecting the previous type.${isPkCol ? ' Column is part of the PRIMARY KEY and requires manual DBA coordination.' : ''}`,
+                recommendation: isPkCol
+                  ? 'PRIMARY KEY type migrations require coordinated FK and PK cutover under DBA review.'
+                  : `Expand-Contract: add nullable shadow column ${colName}_v2 ${newType} in Phase 1, backfill using ${usingExpression ? `(${usingExpression})` : `${colName}::${newType}`} in keyset batches with dual-write in Phase 2, then validate NOT NULL, transfer defaults/indexes, and swap in Phase 3.`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} requires a full heap rewrite and index rebuild under ACCESS EXCLUSIVE for non-binary-coercible type changes.`,
               });
             }
@@ -970,18 +1241,18 @@ export function analyzeMigration(
 
           // ALTER COLUMN col SET NOT NULL
           if (r0 === 'SET' && r1 === 'NOT' && r2 === 'NULL') {
-            const hasValidatedCheck = Boolean(
-              tableMeta?.checkNotNullColumns.includes(colName),
-            );
+            const hasValidatedCheck = tableMeta.checkNotNullColumns.includes(colName);
             if (hasValidatedCheck) {
               pushFinding({
                 ruleCode: 'PG_LOCK_SET_NOT_NULL_FAST',
                 title: `SET NOT NULL on ${tableName}.${colName} verified via existing CHECK constraint`,
-                severity: hasLockTimeout ? 'LOW' : 'MEDIUM',
+                severity: isLockTimeoutActive() ? 'LOW' : 'MEDIUM',
                 lockLevel: 'ACCESS EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [],
                 columnName: colName,
+                columnSqlName: colSqlName,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
@@ -991,8 +1262,13 @@ export function analyzeMigration(
                 requiresManualDbaReview: false,
                 autoRewritable: false,
                 explanation: `Existing validated CHECK (${colName} IS NOT NULL) allows PostgreSQL ${pgVersion} to skip the table scan, though a brief ACCESS EXCLUSIVE lock is still acquired.`,
-                recommendation: `Pair with SET lock_timeout = '2s' to avoid lock-queue amplification.`,
+                recommendation: "Pair with SET lock_timeout = '2s' to avoid lock-queue amplification.",
                 pgVersionNotes: `PostgreSQL 12+ (including PG ${pgVersion}) skips scanning when a validated CHECK (col IS NOT NULL) exists.`,
+              });
+              passthroughDdl.push({
+                sql: `${actionSql};`,
+                runInTransaction: true,
+                lockLevel: 'ACCESS EXCLUSIVE',
               });
             } else {
               pushFinding({
@@ -1001,8 +1277,11 @@ export function analyzeMigration(
                 severity: 'CRITICAL',
                 lockLevel: 'ACCESS EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [],
                 columnName: colName,
+                columnSqlName: colSqlName,
+                defaultExpression: colMeta?.defaultSql,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
@@ -1012,7 +1291,7 @@ export function analyzeMigration(
                 requiresManualDbaReview: false,
                 autoRewritable: true,
                 explanation: `ALTER COLUMN ${colName} SET NOT NULL without a pre-validated CHECK constraint scans every row of ${tableName} while holding ACCESS EXCLUSIVE, blocking all reads and writes and rejecting inserts from N-1 pods that omit ${colName}.`,
-                recommendation: `Phase 1: ADD CONSTRAINT chk_${tableName}_${colName}_not_null CHECK (${colName} IS NOT NULL) NOT VALID. Phase 2: backfill NULLs in batches. Phase 3: VALIDATE CONSTRAINT (SHARE UPDATE EXCLUSIVE) then SET NOT NULL.`,
+                recommendation: `Phase 1: ADD CONSTRAINT ${sanitizeLocalIdent(`chk_${tableName}_${colName}_not_null`)} CHECK (${colSqlName} IS NOT NULL) NOT VALID (after app writers stop inserting NULLs). Phase 2: backfill existing NULLs with a business-approved value. Phase 3: VALIDATE CONSTRAINT (SHARE UPDATE EXCLUSIVE) then SET NOT NULL.`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} validates NOT VALID CHECK constraints with SHARE UPDATE EXCLUSIVE (non-blocking), enabling a millisecond metadata-only SET NOT NULL afterward.`,
               });
             }
@@ -1021,7 +1300,7 @@ export function analyzeMigration(
 
           // ALTER COLUMN col DROP DEFAULT
           if (r0 === 'DROP' && r1 === 'DEFAULT') {
-            const isColNotNull = tableMeta?.columns[colName]?.nullable === false;
+            const isColNotNull = colMeta?.nullable === false;
             if (isColNotNull) {
               pushFinding({
                 ruleCode: 'PG_ROLLING_DEPLOY_DROP_DEFAULT',
@@ -1029,8 +1308,10 @@ export function analyzeMigration(
                 severity: 'HIGH',
                 lockLevel: 'ACCESS EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [],
                 columnName: colName,
+                columnSqlName: colSqlName,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
@@ -1045,42 +1326,55 @@ export function analyzeMigration(
                 pgVersionNotes: `PostgreSQL ${pgVersion} acquires brief ACCESS EXCLUSIVE for DROP DEFAULT.`,
               });
             }
+            passthroughDdl.push({
+              sql: `${actionSql};`,
+              runInTransaction: true,
+              lockLevel: 'ACCESS EXCLUSIVE',
+            });
             continue;
           }
 
-          // ALTER COLUMN col SET DEFAULT / DROP NOT NULL -> brief ACCESS EXCLUSIVE
+          // ALTER COLUMN col SET DEFAULT / DROP NOT NULL -> preserve in Phase 1!
           if (
             (r0 === 'SET' && r1 === 'DEFAULT') ||
             (r0 === 'DROP' && r1 === 'NOT' && r2 === 'NULL')
           ) {
             highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
-            if (!hasLockTimeout) {
+            if (!isLockTimeoutActive()) {
+              if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
               sawHighRiskLockWithoutTimeout = true;
             }
+            passthroughDdl.push({
+              sql: `${actionSql};`,
+              runInTransaction: true,
+              lockLevel: 'ACCESS EXCLUSIVE',
+            });
             continue;
           }
         }
 
-        // 9e. ADD [CONSTRAINT name] FOREIGN KEY / CHECK / UNIQUE / PRIMARY KEY
+        // 10e. ADD [CONSTRAINT name] FOREIGN KEY / CHECK / UNIQUE / PRIMARY KEY / COLUMN
         if (a0 === 'ADD') {
-          let cursor = 1;
+          let actCursor = 1;
           let constraintName = '';
+          let constraintSqlName = '';
           let isExplicitConstraint = false;
 
-          if (action[cursor]?.upper === 'CONSTRAINT' && action[cursor + 1]) {
-            constraintName = normalizeIdentifier(action[cursor + 1].value);
-            cursor += 2;
+          if (action[actCursor]?.upper === 'CONSTRAINT' && action[actCursor + 1]) {
+            constraintName = normalizeIdentifier(action[actCursor + 1].value);
+            constraintSqlName = formatTokenIdent(action[actCursor + 1]);
+            actCursor += 2;
             isExplicitConstraint = true;
           }
 
-          const head = action[cursor]?.upper ?? '';
+          const head = action[actCursor]?.upper ?? '';
           const hasNotValid = action.some(
             (t, i) => t.upper === 'NOT' && action[i + 1]?.upper === 'VALID',
           );
 
-          // ADD FOREIGN KEY
-          if (head === 'FOREIGN' && action[cursor + 1]?.upper === 'KEY') {
-            const fkOpen = action.findIndex((t, i) => i > cursor && t.value === '(');
+          // ADD FOREIGN KEY (preserves composite keys, ON DELETE, ON UPDATE, DEFERRABLE!)
+          if (head === 'FOREIGN' && action[actCursor + 1]?.upper === 'KEY') {
+            const fkOpen = action.findIndex((t, i) => i > actCursor && t.value === '(');
             const fkClose = fkOpen !== -1 ? findMatchingParen(action, fkOpen) : -1;
             const fromCol =
               fkOpen !== -1 && action[fkOpen + 1]
@@ -1090,10 +1384,30 @@ export function analyzeMigration(
             const targetRef = refIdx !== -1 ? readQualifiedName(action, refIdx + 1) : null;
             const targetTable = targetRef?.fullName ?? 'parent_table';
             let targetCol = 'id';
-            if (targetRef && action[targetRef.nextIndex]?.value === '(' && action[targetRef.nextIndex + 1]) {
+            if (
+              targetRef &&
+              action[targetRef.nextIndex]?.value === '(' &&
+              action[targetRef.nextIndex + 1]
+            ) {
               targetCol = normalizeIdentifier(action[targetRef.nextIndex + 1].value);
             }
-            const cname = constraintName || `fk_${tableName}_${fromCol}_${targetTable}`;
+            const cname =
+              constraintName || sanitizeLocalIdent(`fk_${tableName}_${fromCol}_${targetTable}`);
+            const cnameSql = constraintSqlName || cname;
+
+            // Update chronological FK graph
+            ensureTable(catalog, targetTable, targetRef?.sqlName);
+            addForeignKey(catalog, {
+              constraintName: cname,
+              fromTable: tableName,
+              fromColumn: fromCol,
+              toTable: targetTable,
+              toColumn: targetCol,
+              source: 'migration',
+            });
+
+            // Capture full FOREIGN KEY (...) REFERENCES ... [ON DELETE ...] [DEFERRABLE ...] clause
+            const fkDefinitionSql = tokensToSql(action.slice(actCursor));
 
             if (!hasNotValid) {
               pushFinding({
@@ -1102,11 +1416,14 @@ export function analyzeMigration(
                 severity: 'CRITICAL',
                 lockLevel: 'SHARE ROW EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [targetTable],
                 columnName: fromCol,
                 constraintName: cname,
+                constraintSqlName: cnameSql,
                 fkTargetTable: targetTable,
                 fkTargetColumn: targetCol,
+                fkDefinitionSql,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
@@ -1116,23 +1433,48 @@ export function analyzeMigration(
                 requiresManualDbaReview: false,
                 autoRewritable: true,
                 explanation: `Adding foreign key ${cname} without NOT VALID acquires SHARE ROW EXCLUSIVE on BOTH ${tableName} AND ${targetTable} while scanning ${tableName}, blocking all writes on both tables simultaneously.`,
-                recommendation: `Phase 1: ADD CONSTRAINT ${cname} FOREIGN KEY (${fromCol}) REFERENCES ${targetTable}(${targetCol}) NOT VALID (brief lock, no scan). Phase 3: ALTER TABLE ${tableName} VALIDATE CONSTRAINT ${cname} (SHARE UPDATE EXCLUSIVE).`,
+                recommendation: `Phase 1: ADD CONSTRAINT ${cnameSql} ${fkDefinitionSql} NOT VALID (brief lock, no scan). Phase 3: ALTER TABLE ${tableSqlName} VALIDATE CONSTRAINT ${cnameSql} (SHARE UPDATE EXCLUSIVE).`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} acquires SHARE ROW EXCLUSIVE on both referencing and referenced tables during ADD FOREIGN KEY, and drops validation to SHARE UPDATE EXCLUSIVE when split via NOT VALID + VALIDATE CONSTRAINT.`,
               });
             } else {
               highestLock = higherLock(highestLock, 'SHARE ROW EXCLUSIVE');
-              if (!hasLockTimeout) sawHighRiskLockWithoutTimeout = true;
+              if (!isLockTimeoutActive()) {
+                if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
+                sawHighRiskLockWithoutTimeout = true;
+              }
+              passthroughDdl.push({
+                sql: `${actionSql};`,
+                runInTransaction: true,
+                lockLevel: 'SHARE ROW EXCLUSIVE',
+              });
             }
             continue;
           }
 
           // ADD CHECK
           if (head === 'CHECK') {
-            const chkOpen = action.findIndex((t, i) => i > cursor && t.value === '(');
-            const chkClose = chkOpen !== -1 ? findMatchingParen(action, chkOpen) : action.length - 1;
+            const chkOpen = action.findIndex((t, i) => i > actCursor && t.value === '(');
+            const chkClose =
+              chkOpen !== -1 ? findMatchingParen(action, chkOpen) : action.length - 1;
             const checkExpr =
               chkOpen !== -1 ? tokensToSql(action.slice(chkOpen + 1, chkClose)) : '';
-            const cname = constraintName || `chk_${tableName}_rule`;
+            const cname = constraintName || sanitizeLocalIdent(`chk_${tableName}_rule`);
+            const cnameSql = constraintSqlName || cname;
+
+            // Update chronological CHECK catalog
+            if (chkOpen !== -1) {
+              const nnCol = extractCheckNotNullColumn(action.slice(chkOpen, chkClose + 1));
+              if (nnCol) {
+                tableMeta.checkNotNullConstraints.push({
+                  constraintName: cname,
+                  columnName: nnCol,
+                  validated: !hasNotValid,
+                });
+                if (!hasNotValid && !tableMeta.checkNotNullColumns.includes(nnCol)) {
+                  tableMeta.checkNotNullColumns.push(nnCol);
+                }
+              }
+            }
 
             if (!hasNotValid) {
               pushFinding({
@@ -1141,8 +1483,10 @@ export function analyzeMigration(
                 severity: 'CRITICAL',
                 lockLevel: 'ACCESS EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [],
                 constraintName: cname,
+                constraintSqlName: cnameSql,
                 checkExpression: checkExpr,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
@@ -1153,25 +1497,35 @@ export function analyzeMigration(
                 requiresManualDbaReview: false,
                 autoRewritable: true,
                 explanation: `ADD CONSTRAINT ${cname} CHECK (...) without NOT VALID performs a full-table scan of ${tableName} while holding ACCESS EXCLUSIVE, blocking all reads and writes.`,
-                recommendation: `Split into ADD CONSTRAINT ${cname} CHECK (${checkExpr}) NOT VALID in Phase 1 and VALIDATE CONSTRAINT ${cname} in Phase 3.`,
+                recommendation: `Split into ADD CONSTRAINT ${cnameSql} CHECK (${checkExpr}) NOT VALID in Phase 1 and VALIDATE CONSTRAINT ${cnameSql} in Phase 3.`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} validates NOT VALID CHECK constraints with SHARE UPDATE EXCLUSIVE.`,
               });
             } else {
               highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
-              if (!hasLockTimeout) sawHighRiskLockWithoutTimeout = true;
+              if (!isLockTimeoutActive()) {
+                if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
+                sawHighRiskLockWithoutTimeout = true;
+              }
+              passthroughDdl.push({
+                sql: `${actionSql};`,
+                runInTransaction: true,
+                lockLevel: 'ACCESS EXCLUSIVE',
+              });
             }
             continue;
           }
 
           // ADD UNIQUE / PRIMARY KEY
-          if (head === 'UNIQUE' || (head === 'PRIMARY' && action[cursor + 1]?.upper === 'KEY')) {
+          if (head === 'UNIQUE' || (head === 'PRIMARY' && action[actCursor + 1]?.upper === 'KEY')) {
             const usesExistingIndex = action.some(
               (t, i) => t.upper === 'USING' && action[i + 1]?.upper === 'INDEX',
             );
-            const uOpen = action.findIndex((t, i) => i > cursor && t.value === '(');
+            const uOpen = action.findIndex((t, i) => i > actCursor && t.value === '(');
             const uClose = uOpen !== -1 ? findMatchingParen(action, uOpen) : -1;
             const cols = uOpen !== -1 ? tokensToSql(action.slice(uOpen + 1, uClose)) : 'id';
-            const cname = constraintName || `uq_${tableName}_${cols.replace(/[^a-z0-9_]/gi, '_')}`;
+            const cname =
+              constraintName || sanitizeLocalIdent(`uq_${tableName}_${cols}`);
+            const cnameSql = constraintSqlName || cname;
 
             if (!usesExistingIndex) {
               pushFinding({
@@ -1180,8 +1534,10 @@ export function analyzeMigration(
                 severity: 'CRITICAL',
                 lockLevel: 'ACCESS EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [],
                 constraintName: cname,
+                constraintSqlName: cnameSql,
                 indexColumns: cols,
                 indexUnique: true,
                 lineStart: stmt.lineStart,
@@ -1193,12 +1549,20 @@ export function analyzeMigration(
                 requiresManualDbaReview: false,
                 autoRewritable: true,
                 explanation: `ADD ${head} without USING INDEX builds the backing unique index while holding ACCESS EXCLUSIVE on ${tableName}, blocking all reads and writes.`,
-                recommendation: `Build the index online with CREATE UNIQUE INDEX CONCURRENTLY ${cname}_idx ON ${tableName} (${cols}), then attach via ADD CONSTRAINT ${cname} ${head === 'PRIMARY' ? 'PRIMARY KEY' : 'UNIQUE'} USING INDEX ${cname}_idx.`,
+                recommendation: `Build the index online with CREATE UNIQUE INDEX CONCURRENTLY ${sanitizeLocalIdent(`${cname}_idx`)} ON ${tableSqlName} (${cols}), then attach via ADD CONSTRAINT ${cnameSql} ${head === 'PRIMARY' ? 'PRIMARY KEY' : 'UNIQUE'} USING INDEX ${sanitizeLocalIdent(`${cname}_idx`)}.`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} supports attaching a concurrently built unique index via USING INDEX in milliseconds.`,
               });
             } else {
               highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
-              if (!hasLockTimeout) sawHighRiskLockWithoutTimeout = true;
+              if (!isLockTimeoutActive()) {
+                if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
+                sawHighRiskLockWithoutTimeout = true;
+              }
+              passthroughDdl.push({
+                sql: `${actionSql};`,
+                runInTransaction: true,
+                lockLevel: 'ACCESS EXCLUSIVE',
+              });
             }
             continue;
           }
@@ -1214,7 +1578,9 @@ export function analyzeMigration(
             ) {
               cIdx += 3;
             }
-            const colName = action[cIdx] ? normalizeIdentifier(action[cIdx].value) : 'new_col';
+            const colTok = action[cIdx];
+            const colName = colTok ? normalizeIdentifier(colTok.value) : 'new_col';
+            const colSqlName = colTok ? formatTokenIdent(colTok) : colName;
             const rest = action.slice(cIdx + 1);
 
             const constraintKeywords = new Set([
@@ -1263,8 +1629,7 @@ export function analyzeMigration(
             const hasUnique = colRest.some((t) => t.upper === 'UNIQUE');
             const refIdx = colRest.findIndex((t) => t.upper === 'REFERENCES');
 
-            let defaultExpr = '';
-            let isVolatile = false;
+            // SERIAL / BIGSERIAL / SMALLSERIAL / GENERATED AS IDENTITY
             if (isSerialType || hasGeneratedIdentity) {
               const baseInt =
                 colTypeLower === 'bigserial' || colTypeLower === 'serial8'
@@ -1272,18 +1637,23 @@ export function analyzeMigration(
                   : colTypeLower === 'smallserial' || colTypeLower === 'serial2'
                     ? 'SMALLINT'
                     : 'INTEGER';
-              defaultExpr = `nextval('${tableName}_${colName}_seq')`;
-              isVolatile = true;
+              const seqName = sanitizeLocalIdent(`${tableName}_${colName}_seq`);
+              const defaultExpr = `nextval('${seqName}')`;
               pushFinding({
                 ruleCode: 'PG_LOCK_VOLATILE_DEFAULT_REWRITE',
                 title: `ADD COLUMN ${tableName}.${colName} (${colType}) expands to volatile nextval() and rewrites table`,
                 severity: 'CRITICAL',
                 lockLevel: 'ACCESS EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [],
                 columnName: colName,
+                columnSqlName: colSqlName,
                 newDataType: isSerialType ? baseInt : colType,
                 defaultExpression: defaultExpr,
+                hasNotNull: true,
+                isSerialType: true,
+                sequenceName: seqName,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
@@ -1293,11 +1663,15 @@ export function analyzeMigration(
                 requiresManualDbaReview: false,
                 autoRewritable: true,
                 explanation: `${isSerialType ? colType.toUpperCase() : 'GENERATED AS IDENTITY'} implicitly attaches a volatile sequence nextval() default and NOT NULL constraint, forcing PostgreSQL to rewrite every row of ${tableName} under ACCESS EXCLUSIVE.`,
-                recommendation: `Create the sequence separately, add nullable ${colName} ${isSerialType ? baseInt : colType} in Phase 1, backfill in keyset batches in Phase 2, then validate NOT NULL in Phase 3.`,
+                recommendation: `Create sequence ${seqName}, add nullable ${colSqlName} ${isSerialType ? baseInt : colType} in Phase 1, backfill in batches in Phase 2, then validate NOT NULL and bind sequence ownership in Phase 3.`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} cannot use fast defaults for SERIAL or IDENTITY columns on populated tables and rewrites the heap under ACCESS EXCLUSIVE.`,
               });
               continue;
             }
+
+            let defaultExpr = '';
+            let defaultVol: DefaultVolatility = 'safe';
+            let unknownFnName: string | undefined;
             if (defaultIdx !== -1) {
               const exprTokens: Token[] = [];
               let d = 0;
@@ -1315,42 +1689,63 @@ export function analyzeMigration(
                 exprTokens.push(colRest[j]);
               }
               defaultExpr = tokensToSql(exprTokens);
-              isVolatile = isVolatileDefaultExpression(exprTokens);
+              const classified = classifyDefaultVolatility(exprTokens);
+              defaultVol = classified.volatility;
+              unknownFnName = classified.funcName;
             }
 
+            let emittedColumnFinding = false;
+
             if (hasGeneratedStored) {
+              const asIdx = colRest.findIndex((t) => t.upper === 'AS');
+              const genOpen =
+                asIdx !== -1 ? colRest.findIndex((t, i) => i > asIdx && t.value === '(') : -1;
+              const genClose = genOpen !== -1 ? findMatchingParen(colRest, genOpen) : -1;
+              const generatedExpression =
+                genOpen !== -1 && genClose > genOpen
+                  ? tokensToSql(colRest.slice(genOpen + 1, genClose))
+                  : undefined;
+
               pushFinding({
                 ruleCode: 'PG_LOCK_GENERATED_STORED_REWRITE',
                 title: `ADD COLUMN ${tableName}.${colName} GENERATED ALWAYS AS ... STORED rewrites table`,
                 severity: 'CRITICAL',
                 lockLevel: 'ACCESS EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [],
                 columnName: colName,
+                columnSqlName: colSqlName,
                 newDataType: colType,
+                generatedExpression,
+                hasNotNull,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
                 tableRewrite: true,
                 fullTableScan: true,
                 rollingDeployBreak: false,
-                requiresManualDbaReview: false,
-                autoRewritable: true,
+                requiresManualDbaReview: !generatedExpression,
+                autoRewritable: Boolean(generatedExpression),
                 explanation: `Adding a STORED generated column forces PostgreSQL to rewrite the entire ${tableName} heap while holding ACCESS EXCLUSIVE.`,
-                recommendation: `Add nullable ${colName} ${colType} in Phase 1, backfill via batched keyset updates in Phase 2, and populate via application or trigger.`,
+                recommendation: `Add nullable ${colSqlName} ${colType} in Phase 1, backfill via batched updates using (${generatedExpression ?? 'expression'}) in Phase 2, and keep updated via trigger or application writes.`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} requires a full-table rewrite under ACCESS EXCLUSIVE for ADD COLUMN ... GENERATED ALWAYS AS (...) STORED.`,
               });
-            } else if (defaultIdx !== -1 && isVolatile) {
+              emittedColumnFinding = true;
+            } else if (defaultIdx !== -1 && defaultVol === 'volatile') {
               pushFinding({
                 ruleCode: 'PG_LOCK_VOLATILE_DEFAULT_REWRITE',
                 title: `ADD COLUMN ${tableName}.${colName} with volatile DEFAULT (${defaultExpr}) forces full-table rewrite`,
                 severity: 'CRITICAL',
                 lockLevel: 'ACCESS EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [],
                 columnName: colName,
+                columnSqlName: colSqlName,
                 newDataType: colType,
                 defaultExpression: defaultExpr,
+                hasNotNull,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
@@ -1360,9 +1755,37 @@ export function analyzeMigration(
                 requiresManualDbaReview: false,
                 autoRewritable: true,
                 explanation: `Because ${defaultExpr} is VOLATILE, PostgreSQL cannot use the PG 11+ fast default optimization. It rewrites every row of ${tableName} under ACCESS EXCLUSIVE, causing total read and write downtime.`,
-                recommendation: `Phase 1: ADD COLUMN ${colName} ${colType} (nullable, no volatile default) + SET DEFAULT ${defaultExpr} for new rows. Phase 2: backfill existing NULLs in keyset batches. Phase 3: validate CHECK (${colName} IS NOT NULL) and SET NOT NULL.`,
+                recommendation: `Phase 1: ADD COLUMN ${colSqlName} ${colType} (nullable, no volatile default) + SET DEFAULT ${defaultExpr} for new rows. Phase 2: backfill existing NULLs in batches.${hasNotNull ? ' Phase 3: validate CHECK NOT NULL and SET NOT NULL.' : ''}`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} fast-default optimization applies ONLY to non-volatile defaults; volatile defaults (${defaultExpr}) trigger a full heap rewrite.`,
               });
+              emittedColumnFinding = true;
+            } else if (defaultIdx !== -1 && defaultVol === 'unknown_function') {
+              pushFinding({
+                ruleCode: 'PG_LOCK_UNKNOWN_DEFAULT_VOLATILITY',
+                title: `ADD COLUMN ${tableName}.${colName} calls custom DEFAULT function ${unknownFnName}() with unverified volatility`,
+                severity: 'CRITICAL',
+                lockLevel: 'ACCESS EXCLUSIVE',
+                tableName,
+                tableSqlName,
+                secondaryTables: [],
+                columnName: colName,
+                columnSqlName: colSqlName,
+                newDataType: colType,
+                defaultExpression: defaultExpr,
+                hasNotNull,
+                lineStart: stmt.lineStart,
+                lineEnd: stmt.lineEnd,
+                sqlSnippet: actionSql,
+                tableRewrite: true,
+                fullTableScan: true,
+                rollingDeployBreak: hasNotNull,
+                requiresManualDbaReview: true,
+                autoRewritable: false,
+                explanation: `Custom function ${unknownFnName}() is not a built-in IMMUTABLE/STABLE function. If defined as VOLATILE in pg_proc (PostgreSQL's default for functions), ADD COLUMN rewrites the entire ${tableName} heap under ACCESS EXCLUSIVE. LockSmith fails closed.`,
+                recommendation: `Verify provolatile in pg_proc for ${unknownFnName}(), or split into nullable ADD COLUMN + SET DEFAULT + batched backfill.`,
+                pgVersionNotes: `PostgreSQL ${pgVersion} treats user-defined functions as VOLATILE by default unless explicitly declared IMMUTABLE or STABLE.`,
+              });
+              emittedColumnFinding = true;
             } else if (hasNotNull && defaultIdx === -1) {
               pushFinding({
                 ruleCode: 'PG_LOCK_ADD_NOT_NULL_NO_DEFAULT',
@@ -1370,9 +1793,12 @@ export function analyzeMigration(
                 severity: 'CRITICAL',
                 lockLevel: 'ACCESS EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [],
                 columnName: colName,
+                columnSqlName: colSqlName,
                 newDataType: colType,
+                hasNotNull: true,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
@@ -1386,17 +1812,20 @@ export function analyzeMigration(
                   'Add the column nullable in Phase 1, backfill in Phase 2, and enforce NOT NULL via NOT VALID CHECK + VALIDATE CONSTRAINT in Phase 3.',
                 pgVersionNotes: `PostgreSQL ${pgVersion} rejects ADD COLUMN ... NOT NULL without DEFAULT on non-empty tables.`,
               });
-            } else if (defaultIdx !== -1 && !isVolatile) {
-              // Fast default in PG 11+ - safe unless lock_timeout missing
+              emittedColumnFinding = true;
+            } else {
+              // Fast PG 11+ metadata-only ADD COLUMN (safe): preserve in passthroughDdl!
               highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
-              if (!hasLockTimeout) {
+              if (!isLockTimeoutActive()) {
+                if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
                 sawHighRiskLockWithoutTimeout = true;
               }
-            } else {
-              // Plain nullable ADD COLUMN: fast metadata-only, brief ACCESS EXCLUSIVE
-              highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
-              if (!hasLockTimeout) {
-                sawHighRiskLockWithoutTimeout = true;
+              if (!hasUnique && refIdx === -1) {
+                passthroughDdl.push({
+                  sql: `${actionSql};`,
+                  runInTransaction: true,
+                  lockLevel: 'ACCESS EXCLUSIVE',
+                });
               }
             }
 
@@ -1407,9 +1836,11 @@ export function analyzeMigration(
                 severity: 'CRITICAL',
                 lockLevel: 'ACCESS EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [],
                 columnName: colName,
-                indexColumns: colName,
+                columnSqlName: colSqlName,
+                indexColumns: colSqlName,
                 indexUnique: true,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
@@ -1423,6 +1854,13 @@ export function analyzeMigration(
                 recommendation: `Add the column without UNIQUE, build CREATE UNIQUE INDEX CONCURRENTLY, then attach via ADD CONSTRAINT ... UNIQUE USING INDEX.`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} builds inline UNIQUE indexes synchronously under ACCESS EXCLUSIVE.`,
               });
+              if (!emittedColumnFinding) {
+                passthroughDdl.push({
+                  sql: `ALTER TABLE ${tableSqlName} ADD COLUMN IF NOT EXISTS ${colSqlName} ${colType};`,
+                  runInTransaction: true,
+                  lockLevel: 'ACCESS EXCLUSIVE',
+                });
+              }
             }
 
             if (refIdx !== -1) {
@@ -1436,17 +1874,32 @@ export function analyzeMigration(
               ) {
                 targetCol = normalizeIdentifier(colRest[targetRef.nextIndex + 1].value);
               }
+              const cname = sanitizeLocalIdent(`fk_${tableName}_${colName}_${targetTable}`);
+              ensureTable(catalog, targetTable, targetRef?.sqlName);
+              addForeignKey(catalog, {
+                constraintName: cname,
+                fromTable: tableName,
+                fromColumn: colName,
+                toTable: targetTable,
+                toColumn: targetCol,
+                source: 'migration',
+              });
+              const refClauseSql = tokensToSql(colRest.slice(refIdx));
               pushFinding({
                 ruleCode: 'PG_LOCK_FK_WITHOUT_NOT_VALID',
                 title: `Inline REFERENCES ${tableName}.${colName} -> ${targetTable} locks both tables`,
                 severity: 'HIGH',
                 lockLevel: 'SHARE ROW EXCLUSIVE',
                 tableName,
+                tableSqlName,
                 secondaryTables: [targetTable],
                 columnName: colName,
-                constraintName: `fk_${tableName}_${colName}_${targetTable}`,
+                columnSqlName: colSqlName,
+                constraintName: cname,
+                constraintSqlName: cname,
                 fkTargetTable: targetTable,
                 fkTargetColumn: targetCol,
+                fkDefinitionSql: `FOREIGN KEY (${colSqlName}) ${refClauseSql}`,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
@@ -1456,15 +1909,22 @@ export function analyzeMigration(
                 requiresManualDbaReview: false,
                 autoRewritable: true,
                 explanation: `Inline REFERENCES creates a validated foreign key immediately, acquiring SHARE ROW EXCLUSIVE on both ${tableName} and ${targetTable}.`,
-                recommendation: `Add column first, then ADD CONSTRAINT ... FOREIGN KEY (${colName}) REFERENCES ${targetTable}(${targetCol}) NOT VALID, and VALIDATE CONSTRAINT in Phase 3.`,
+                recommendation: `Add column first, then ADD CONSTRAINT ${cname} FOREIGN KEY (${colSqlName}) ${refClauseSql} NOT VALID, and VALIDATE CONSTRAINT in Phase 3.`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} locks both child and parent tables during inline FK creation.`,
               });
+              if (!emittedColumnFinding) {
+                passthroughDdl.push({
+                  sql: `ALTER TABLE ${tableSqlName} ADD COLUMN IF NOT EXISTS ${colSqlName} ${colType};`,
+                  runInTransaction: true,
+                  lockLevel: 'ACCESS EXCLUSIVE',
+                });
+              }
             }
             continue;
           }
         }
 
-        // 9f. ATTACH / DETACH PARTITION
+        // 10f. ATTACH / DETACH PARTITION
         if (a0 === 'DETACH' && a1 === 'PARTITION') {
           const isConcurrent = action.some((t) => t.upper === 'CONCURRENTLY');
           if (!isConcurrent) {
@@ -1474,6 +1934,7 @@ export function analyzeMigration(
               severity: 'CRITICAL',
               lockLevel: 'ACCESS EXCLUSIVE',
               tableName,
+              tableSqlName,
               secondaryTables: [],
               lineStart: stmt.lineStart,
               lineEnd: stmt.lineEnd,
@@ -1484,7 +1945,7 @@ export function analyzeMigration(
               requiresManualDbaReview: false,
               autoRewritable: true,
               explanation: `DETACH PARTITION without CONCURRENTLY acquires ACCESS EXCLUSIVE on parent table ${tableName}, blocking all queries across every partition.`,
-              recommendation: `Use ALTER TABLE ${tableName} DETACH PARTITION ... CONCURRENTLY outside a transaction block.`,
+              recommendation: `Use ALTER TABLE ${tableSqlName} DETACH PARTITION ... CONCURRENTLY outside a transaction block.`,
               pgVersionNotes: `PostgreSQL 14+ (including PG ${pgVersion}) supports DETACH PARTITION CONCURRENTLY using SHARE UPDATE EXCLUSIVE.`,
             });
           } else if (inTransaction) {
@@ -1494,7 +1955,9 @@ export function analyzeMigration(
               severity: 'CRITICAL',
               lockLevel: 'SHARE UPDATE EXCLUSIVE',
               tableName,
+              tableSqlName,
               secondaryTables: [],
+              concurrentStmtKind: 'DETACH_PARTITION',
               lineStart: stmt.lineStart,
               lineEnd: stmt.lineEnd,
               sqlSnippet: actionSql,
@@ -1508,18 +1971,28 @@ export function analyzeMigration(
               recommendation: 'Run DETACH PARTITION CONCURRENTLY outside BEGIN/COMMIT.',
               pgVersionNotes: `PostgreSQL ${pgVersion} requires DETACH PARTITION CONCURRENTLY to run outside a transaction.`,
             });
+          } else {
+            highestLock = higherLock(highestLock, 'SHARE UPDATE EXCLUSIVE');
+            passthroughDdl.push({
+              sql: `${actionSql};`,
+              runInTransaction: false,
+              lockLevel: 'SHARE UPDATE EXCLUSIVE',
+            });
           }
           continue;
         }
 
         if (a0 === 'ATTACH' && a1 === 'PARTITION') {
+          const childRef = readQualifiedName(action, 2);
+          const childTable = childRef?.fullName;
           pushFinding({
             ruleCode: 'PG_LOCK_ATTACH_PARTITION',
-            title: `ATTACH PARTITION on ${tableName} scans partition unless pre-constrained`,
-            severity: 'MEDIUM',
-            lockLevel: 'SHARE UPDATE EXCLUSIVE',
+            title: `ATTACH PARTITION on ${tableName} acquires ACCESS EXCLUSIVE on child${childTable ? ` (${childTable})` : ''} and default partition`,
+            severity: 'HIGH',
+            lockLevel: 'ACCESS EXCLUSIVE',
             tableName,
-            secondaryTables: [],
+            tableSqlName,
+            secondaryTables: childTable ? [childTable] : [],
             lineStart: stmt.lineStart,
             lineEnd: stmt.lineEnd,
             sqlSnippet: actionSql,
@@ -1528,28 +2001,47 @@ export function analyzeMigration(
             rollingDeployBreak: false,
             requiresManualDbaReview: false,
             autoRewritable: false,
-            explanation: `ATTACH PARTITION acquires SHARE UPDATE EXCLUSIVE on ${tableName} and ACCESS EXCLUSIVE on the attached child while validating partition bounds.`,
+            explanation: `ATTACH PARTITION acquires SHARE UPDATE EXCLUSIVE on parent ${tableName}, ACCESS EXCLUSIVE on incoming partition ${childTable ?? 'child'}, and ACCESS EXCLUSIVE on any default partition while validating bounds.`,
             recommendation:
-              'Pre-validate a matching CHECK constraint on the child table before running ATTACH PARTITION to skip the partition scan.',
-            pgVersionNotes: `PostgreSQL ${pgVersion} skips scanning the child table when a validated CHECK constraint implies the partition bound.`,
+              'Pre-validate a matching CHECK constraint on the incoming child table before running ATTACH PARTITION to skip the scan, and guard with SET lock_timeout.',
+            pgVersionNotes: `PostgreSQL ${pgVersion} acquires ACCESS EXCLUSIVE on the attached partition and default partition during ATTACH PARTITION.`,
+          });
+          passthroughDdl.push({
+            sql: `${actionSql};`,
+            runInTransaction: true,
+            lockLevel: 'ACCESS EXCLUSIVE',
           });
           continue;
         }
 
-        // 9g. DROP CONSTRAINT -> brief ACCESS EXCLUSIVE (warn if unguarded)
+        // 10g. DROP CONSTRAINT -> brief ACCESS EXCLUSIVE + update chronological catalog
         if (a0 === 'DROP' && a1 === 'CONSTRAINT') {
+          let cIdx = 2;
+          if (action[cIdx]?.upper === 'IF' && action[cIdx + 1]?.upper === 'EXISTS') cIdx += 2;
+          if (action[cIdx]) {
+            dropCheckConstraintFromTable(tableMeta, action[cIdx].value);
+          }
           highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
-          if (!hasLockTimeout) sawHighRiskLockWithoutTimeout = true;
+          if (!isLockTimeoutActive()) {
+            if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
+            sawHighRiskLockWithoutTimeout = true;
+          }
+          passthroughDdl.push({
+            sql: `${actionSql};`,
+            runInTransaction: true,
+            lockLevel: 'ACCESS EXCLUSIVE',
+          });
           continue;
         }
 
-        // 9h. Fail-closed on unrecognized ALTER TABLE action
+        // 10h. Fail-closed on unrecognized ALTER TABLE action
         pushFinding({
           ruleCode: 'PG_UNKNOWN_ALTER_ACTION',
           title: `Unrecognized ALTER TABLE action on ${tableName} requires DBA review`,
           severity: 'HIGH',
           lockLevel: 'ACCESS EXCLUSIVE',
           tableName,
+          tableSqlName,
           secondaryTables: [],
           lineStart: stmt.lineStart,
           lineEnd: stmt.lineEnd,
@@ -1568,16 +2060,7 @@ export function analyzeMigration(
       continue;
     }
 
-    // 10. CREATE TABLE (safe metadata creation; already cataloged)
-    if (
-      t0 === 'CREATE' &&
-      (t1 === 'TABLE' ||
-        ((t1 === 'TEMP' || t1 === 'TEMPORARY' || t1 === 'UNLOGGED') && t2 === 'TABLE'))
-    ) {
-      continue;
-    }
-
-    // 11. ALTER TYPE ... ADD VALUE inside transaction / RENAME VALUE
+    // 11. ALTER TYPE
     if (t0 === 'ALTER' && t1 === 'TYPE') {
       const upperSql = stmt.rawSql.toUpperCase();
       if (upperSql.includes('RENAME VALUE') || upperSql.includes('RENAME ATTRIBUTE')) {
@@ -1602,21 +2085,107 @@ export function analyzeMigration(
             'Add the new enum label first, deploy code reading both values, migrate rows, then deprecate the old label.',
           pgVersionNotes: `PostgreSQL ${pgVersion} ALTER TYPE RENAME VALUE takes immediate effect across queries.`,
         });
+      } else {
+        passthroughDdl.push({
+          sql: `${stmt.rawSql.replace(/;?\s*$/, '')};`,
+          runInTransaction: !upperSql.includes('ADD VALUE'),
+          lockLevel: 'NONE',
+        });
       }
       continue;
     }
 
-    // 12. Standard DML or comments/no-ops are allowed without DDL lock escalation
-    if (['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'COMMENT', 'ANALYZE', 'CREATE'].includes(t0)) {
-      if (t0 === 'CREATE' && (t1 === 'VIEW' || (t1 === 'OR' && tokens[3]?.upper === 'VIEW'))) {
-        continue;
+    // 12. DML statements: accurately record ROW EXCLUSIVE and warn on unbatched full-table UPDATE/DELETE
+    if (t0 === 'UPDATE' || t0 === 'DELETE' || t0 === 'INSERT') {
+      highestLock = higherLock(highestLock, 'ROW EXCLUSIVE');
+      const targetPos =
+        t0 === 'UPDATE'
+          ? tokens[1]?.upper === 'ONLY'
+            ? 2
+            : 1
+          : t0 === 'DELETE'
+            ? tokens[1]?.upper === 'FROM'
+              ? tokens[2]?.upper === 'ONLY'
+                ? 3
+                : 2
+              : 1
+            : tokens[1]?.upper === 'INTO'
+              ? 2
+              : 1;
+      const targetRef = readQualifiedName(tokens, targetPos);
+      const hasWhere = tokens.some((t) => t.upper === 'WHERE');
+      if ((t0 === 'UPDATE' || t0 === 'DELETE') && !hasWhere) {
+        pushFinding({
+          ruleCode: 'PG_DML_UNBATCHED_FULL_TABLE',
+          title: `Unbatched full-table ${t0} on ${targetRef?.fullName ?? 'table'} holds row locks across entire table`,
+          severity: 'HIGH',
+          lockLevel: 'ROW EXCLUSIVE',
+          tableName: targetRef?.fullName ?? null,
+          tableSqlName: targetRef?.sqlName,
+          secondaryTables: [],
+          lineStart: stmt.lineStart,
+          lineEnd: stmt.lineEnd,
+          sqlSnippet: stmt.rawSql,
+          tableRewrite: false,
+          fullTableScan: true,
+          rollingDeployBreak: false,
+          requiresManualDbaReview: false,
+          autoRewritable: false,
+          explanation: `A single-transaction ${t0} without a WHERE clause locks every row in ${targetRef?.fullName ?? 'the table'} (ROW EXCLUSIVE + tuple locks), blocks concurrent updates, and causes massive dead-tuple bloat.`,
+          recommendation: 'Split into 5,000-row batched updates/deletes outside a single transaction.',
+          pgVersionNotes: `PostgreSQL ${pgVersion} acquires ROW EXCLUSIVE on the table and FOR NO KEY UPDATE row locks on every modified tuple until COMMIT.`,
+        });
       }
+      passthroughDdl.push({
+        sql: `${stmt.rawSql.replace(/;?\s*$/, '')};`,
+        runInTransaction: true,
+        lockLevel: 'ROW EXCLUSIVE',
+      });
       continue;
+    }
+
+    // 13. Read-only / benign statements (SELECT, ANALYZE, COMMENT, CREATE SEQUENCE, CREATE VIEW)
+    if (['SELECT', 'COMMENT', 'ANALYZE'].includes(t0)) {
+      continue;
+    }
+    if (
+      t0 === 'CREATE' &&
+      (t1 === 'SEQUENCE' || t1 === 'VIEW' || (t1 === 'OR' && tokens[3]?.upper === 'VIEW'))
+    ) {
+      passthroughDdl.push({
+        sql: `${stmt.rawSql.replace(/;?\s*$/, '')};`,
+        runInTransaction: true,
+        lockLevel: 'NONE',
+      });
+      continue;
+    }
+
+    // 14. Fail-closed on any other unrecognized DDL statement (e.g. ALTER VIEW, DROP SCHEMA, etc.)
+    if (['ALTER', 'DROP', 'CREATE', 'REFRESH'].includes(t0)) {
+      pushFinding({
+        ruleCode: 'PG_UNKNOWN_DDL_FAIL_CLOSED',
+        title: `Unverified DDL statement (${t0} ${t1}) requires manual DBA review`,
+        severity: 'HIGH',
+        lockLevel: 'ACCESS EXCLUSIVE',
+        tableName: null,
+        secondaryTables: [],
+        lineStart: stmt.lineStart,
+        lineEnd: stmt.lineEnd,
+        sqlSnippet: stmt.rawSql,
+        tableRewrite: false,
+        fullTableScan: false,
+        rollingDeployBreak: false,
+        requiresManualDbaReview: true,
+        autoRewritable: false,
+        explanation: `LockSmith does not have a verified online rewrite rule for "${t0} ${t1}" and fails closed to manual DBA review.`,
+        recommendation: 'Verify PostgreSQL lock modes in staging with pg_locks before production rollout.',
+        pgVersionNotes: `PostgreSQL ${pgVersion} DDL statements outside explicit online forms can acquire ACCESS EXCLUSIVE.`,
+      });
     }
   }
 
-  // Emit lock_timeout guardrail finding if any high-risk lock ran unprotected
-  if (sawHighRiskLockWithoutTimeout && !hasLockTimeout) {
+  // Emit lock_timeout guardrail finding if any high-risk lock ran without active lock_timeout
+  if (sawHighRiskLockWithoutTimeout) {
     pushFinding({
       ruleCode: 'PG_MISSING_LOCK_TIMEOUT',
       title: 'Missing SET lock_timeout guardrail exposes production to lock-queue outage',
@@ -1633,17 +2202,15 @@ export function analyzeMigration(
       requiresManualDbaReview: false,
       autoRewritable: true,
       explanation:
-        'Without SET lock_timeout, even a 5ms ACCESS EXCLUSIVE or SHARE ROW EXCLUSIVE DDL statement waiting behind an active SELECT causes every subsequent SELECT, INSERT, UPDATE, and DELETE to pile up in the lock queue and exhaust application connection pools.',
+        'Without an active SET lock_timeout, even a 5ms ACCESS EXCLUSIVE or SHARE ROW EXCLUSIVE DDL statement waiting behind an active SELECT causes every subsequent SELECT, INSERT, UPDATE, and DELETE to pile up in the lock queue and exhaust application connection pools.',
       recommendation:
         "Add SET lock_timeout = '2s'; and SET statement_timeout = '30s'; at the top of every transactional migration phase.",
       pgVersionNotes: `PostgreSQL ${pgVersion} cancels waiting lock acquisition cleanly once lock_timeout expires instead of cascading into a connection-pool outage.`,
     });
   }
 
-  // Build FK Cascade Graph
   const cascadeGraph = buildCascadeGraph(catalog, findings);
 
-  // Metrics & Scoring
   const criticalCount = findings.filter((f) => f.severity === 'CRITICAL').length;
   const highCount = findings.filter((f) => f.severity === 'HIGH').length;
   const mediumCount = findings.filter((f) => f.severity === 'MEDIUM').length;
@@ -1651,7 +2218,9 @@ export function analyzeMigration(
   const tableRewrites = findings.filter((f) => f.tableRewrite).length;
   const rollingDeployBreaks = findings.filter((f) => f.rollingDeployBreak).length;
   const dynamicDdlBlocks = findings.filter(
-    (f) => f.ruleCode === 'PG_DYNAMIC_DDL_FAIL_CLOSED',
+    (f) =>
+      f.ruleCode === 'PG_DYNAMIC_DDL_FAIL_CLOSED' ||
+      f.ruleCode === 'PG_SYNTAX_UNTERMINATED_TOKEN',
   ).length;
   const failClosed = findings.some((f) => f.requiresManualDbaReview);
 
@@ -1685,6 +2254,7 @@ export function analyzeMigration(
     pgVersion,
     catalog,
     findings,
+    passthroughDdl,
     cascadeGraph,
     verdict,
     failClosed,
@@ -1702,8 +2272,7 @@ export function analyzeMigration(
     );
     postRewriteVerdict = phase1Audit.verdict;
     postRewriteSafetyScore = phase1Audit.safetyScore;
-    postRewriteHighestLock =
-      phase1Audit.verdict === 'SAFE' ? 'SHARE UPDATE EXCLUSIVE' : phase1Audit.highestLock;
+    postRewriteHighestLock = phase1Audit.highestLock;
   }
 
   return {
@@ -1717,8 +2286,8 @@ export function analyzeMigration(
     highestLock,
     statementCount: statements.length,
     hasTransactionBlock,
-    hasLockTimeout,
-    hasStatementTimeout,
+    hasLockTimeout: everHadLockTimeout,
+    hasStatementTimeout: everHadStmtTimeout,
     requiresHumanGate,
     failClosed,
     findings,

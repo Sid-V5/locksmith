@@ -26,10 +26,11 @@ import {
 } from '@locksmith/core';
 import {
   createJiraClient,
+  type CreatedSubtaskRef,
   type PersistedIssueState,
 } from './jira-client.js';
 import { getActiveRequestScope } from './request-context.js';
-import type { LockSmithTaskStore } from './task-store.js';
+import { rehydrateVerifiedIssueState, type LockSmithTaskStore } from './task-store.js';
 
 export interface ParsedJiraInvocation {
   text: string;
@@ -171,8 +172,6 @@ export class LockSmithExecutor implements AgentExecutor {
       scope.issueKeyHint = invocation.issueKey;
     }
 
-    // Helper: publish first event as Task (required by @a2a-js/sdk ordering rules),
-    // and all subsequent updates as statusUpdate.
     let publishedInitialTask = false;
     const emitStatus = (state: TaskState, markdown: string) => {
       const status = makeStatus(state, taskId, contextId, markdown);
@@ -228,8 +227,8 @@ export class LockSmithExecutor implements AgentExecutor {
     if (!priorState && jira && invocation.issueKey) {
       const loaded = await jira.loadIssueState(invocation.issueKey);
       if (loaded && loaded.taskId === taskId && loaded.tenantId === tenantId) {
-        priorState = loaded;
-        this.taskStore.rememberIssueState(tenantId, taskId, loaded);
+        priorState = rehydrateVerifiedIssueState(loaded);
+        this.taskStore.rememberIssueState(tenantId, taskId, priorState);
       }
     }
 
@@ -239,17 +238,47 @@ export class LockSmithExecutor implements AgentExecutor {
     if (priorState && priorState.stage === 'awaiting_decision' && priorState.report) {
       const replyText = invocation.commentBody || invocation.text;
       const decision = parseHumanDecision(replyText);
+      const report = priorState.report;
+      const canAutoRewrite = report.plan.applicable && !report.failClosed;
 
       if (decision === 'UNKNOWN') {
+        const optionLines = canAutoRewrite
+          ? [
+              'Please reply with **A**, **B**, or **C**:',
+              '- **A** - Synthesize 3-phase Expand-Contract SQL and create 3 sequenced Jira sub-tasks.',
+              "- **B** - Apply `SET lock_timeout = '2s'; SET statement_timeout = '30s';` maintenance guardrails.",
+              '- **C** - Log an accountable DBA maintenance-window waiver.',
+            ]
+          : [
+              'Automated Option A is disabled for this migration (manual DBA review required). Please reply with **B** or **C**:',
+              "- **B** - Apply `SET lock_timeout = '2s'; SET statement_timeout = '30s';` maintenance guardrails.",
+              '- **C** - Log an accountable DBA maintenance-window waiver.',
+            ];
+
         emitStatus(
           TaskState.TASK_STATE_INPUT_REQUIRED,
           [
-            `I could not match \`${replyText.slice(0, 80)}\` to an approval option.`,
+            `I could not match \`${replyText.replace(/`/g, '').slice(0, 80)}\` to an approval option.`,
             '',
-            'Please reply with **A**, **B**, or **C**:',
-            '- **A** - Synthesize 3-phase Expand-Contract SQL and create 3 sequenced Jira sub-tasks.',
-            '- **B** - Apply `SET lock_timeout = \'2s\'; SET statement_timeout = \'30s\';` maintenance guardrails.',
-            '- **C** - Log an accountable DBA maintenance-window waiver.',
+            ...optionLines,
+          ].join('\n'),
+        );
+        eventBus.finished();
+        return;
+      }
+
+      // Hard server-side safety guard: block Option A when plan is inapplicable or fail-closed
+      if (decision === 'A' && !canAutoRewrite) {
+        emitStatus(
+          TaskState.TASK_STATE_INPUT_REQUIRED,
+          [
+            '### Option A Blocked (Fail-Closed Safety Gate)',
+            '',
+            'Automated 3-phase Expand-Contract SQL and sub-task creation are intentionally withheld because this migration contains dynamic, syntactically invalid, or non-rewritable DDL requiring manual DBA review.',
+            '',
+            'Please choose **B** or **C** instead:',
+            "- **B** - Wrap with `SET lock_timeout = '2s'; SET statement_timeout = '30s';` maintenance guardrails.",
+            '- **C** - Log an accountable DBA maintenance-window waiver on this ticket.',
           ].join('\n'),
         );
         eventBus.finished();
@@ -267,7 +296,6 @@ export class LockSmithExecutor implements AgentExecutor {
         ].join('\n'),
       );
 
-      const report = priorState.report;
       const issueKey = priorState.issueKey || invocation.issueKey || '';
       const projectKey =
         priorState.projectKey ||
@@ -281,18 +309,25 @@ export class LockSmithExecutor implements AgentExecutor {
       }
 
       if (decision === 'A') {
-        const createdSubtasks =
-          priorState.createdSubtasks && priorState.createdSubtasks.length >= 3
-            ? priorState.createdSubtasks
-            : jira && issueKey
-              ? await jira.createExpandContractSubtasks(issueKey, projectKey, report)
-              : [];
+        const existingSubtasks: CreatedSubtaskRef[] = priorState.createdSubtasks ?? [];
+        const outcome =
+          jira && issueKey
+            ? await jira.createExpandContractSubtasksDetailed(
+                issueKey,
+                projectKey,
+                report,
+                existingSubtasks,
+              )
+            : { created: existingSubtasks, failedPhases: [] as number[] };
+
+        const allPhasesCreated =
+          !jira || !issueKey || outcome.failedPhases.length === 0;
 
         const updatedState: PersistedIssueState = {
           ...priorState,
-          stage: 'completed',
-          decision: 'A',
-          createdSubtasks,
+          stage: allPhasesCreated ? 'completed' : 'awaiting_decision',
+          decision: allPhasesCreated ? 'A' : undefined,
+          createdSubtasks: outcome.created,
           updatedAt: new Date().toISOString(),
         };
         this.taskStore.rememberIssueState(tenantId, taskId, updatedState);
@@ -300,15 +335,47 @@ export class LockSmithExecutor implements AgentExecutor {
           await jira.saveIssueState(issueKey, updatedState);
         }
 
+        if (!allPhasesCreated) {
+          emitStatus(
+            TaskState.TASK_STATE_INPUT_REQUIRED,
+            [
+              '### Option A Partially Completed - Retry Required',
+              '',
+              `Created **${outcome.created.length}/${report.plan.phases.length}** Jira sub-task(s). Phase(s) **${outcome.failedPhases.join(', ')}** failed to create in Jira.`,
+              ...(outcome.created.length > 0
+                ? [
+                    '',
+                    '**Already created (will not be duplicated on retry):**',
+                    ...outcome.created.map((s) => `- **${s.key}**: ${s.summary}`),
+                  ]
+                : []),
+              '',
+              'Reply **A** to retry only the missing phase(s), or reply **B** / **C** instead.',
+            ].join('\n'),
+          );
+          eventBus.finished();
+          return;
+        }
+
         emitStatus(
           TaskState.TASK_STATE_COMPLETED,
-          renderPhasePlanMarkdown(report, createdSubtasks),
+          renderPhasePlanMarkdown(report, outcome.created),
         );
         eventBus.finished();
         return;
       }
 
       if (decision === 'B') {
+        let commentRecorded = true;
+        if (jira && issueKey) {
+          commentRecorded = await jira.postIssueAuditComment(
+            issueKey,
+            'LockSmith Option B: Maintenance Timeout Guardrails Applied',
+            `Applied lock_timeout (2s) and statement_timeout (30s) wrapper for ${priorState.sourceName}.`,
+            report.plan.guardedWrapperSql,
+          );
+        }
+
         const updatedState: PersistedIssueState = {
           ...priorState,
           stage: 'completed',
@@ -318,21 +385,27 @@ export class LockSmithExecutor implements AgentExecutor {
         this.taskStore.rememberIssueState(tenantId, taskId, updatedState);
         if (jira && issueKey) {
           await jira.saveIssueState(issueKey, updatedState);
-          await jira.postIssueAuditComment(
-            issueKey,
-            'LockSmith Option B: Maintenance Timeout Guardrails Applied',
-            `Applied lock_timeout (2s) and statement_timeout (30s) wrapper for ${priorState.sourceName}.`,
-            report.plan.guardedWrapperSql,
-          );
         }
 
-        emitStatus(TaskState.TASK_STATE_COMPLETED, renderOptionBMarkdown(report));
+        emitStatus(
+          TaskState.TASK_STATE_COMPLETED,
+          renderOptionBMarkdown(report, commentRecorded),
+        );
         eventBus.finished();
         return;
       }
 
       // Option C: DBA Maintenance-Window Waiver
       const actor = scope?.forge.principal || 'jira-engineer';
+      let commentRecorded = true;
+      if (jira && issueKey) {
+        commentRecorded = await jira.postIssueAuditComment(
+          issueKey,
+          'LockSmith Option C: Accountable DBA Maintenance-Window Waiver',
+          `Waiver initiated by ${actor}. Complete maintenance window, DBA approver, and rollback fields before execution.\n\n${report.plan.waiverTemplate}`,
+        );
+      }
+
       const updatedState: PersistedIssueState = {
         ...priorState,
         stage: 'completed',
@@ -343,14 +416,12 @@ export class LockSmithExecutor implements AgentExecutor {
       this.taskStore.rememberIssueState(tenantId, taskId, updatedState);
       if (jira && issueKey) {
         await jira.saveIssueState(issueKey, updatedState);
-        await jira.postIssueAuditComment(
-          issueKey,
-          'LockSmith Option C: Accountable DBA Maintenance-Window Waiver Logged',
-          `Waiver recorded by ${actor}.\n\n${report.plan.waiverTemplate}`,
-        );
       }
 
-      emitStatus(TaskState.TASK_STATE_COMPLETED, renderOptionCMarkdown(report, actor));
+      emitStatus(
+        TaskState.TASK_STATE_COMPLETED,
+        renderOptionCMarkdown(report, actor, commentRecorded),
+      );
       eventBus.finished();
       return;
     }
@@ -387,7 +458,9 @@ export class LockSmithExecutor implements AgentExecutor {
     let schemaSql: string | undefined;
     let sourceName = 'migration.sql';
     let attachmentsRead: string[] = [];
+    let skippedAttachments: string[] = [];
     let githubUrlsFetched: string[] = [];
+    let skippedGithubUrls: string[] = [];
 
     const replyLower = (invocation.commentBody || invocation.text).toLowerCase();
     const wantsSample =
@@ -405,7 +478,6 @@ export class LockSmithExecutor implements AgentExecutor {
         [invocation.text, invocation.commentBody ?? ''].filter(Boolean).join('\n'),
       );
       if (ctx) {
-        // Resolve numeric workItem.id (e.g. "66454") into real Jira key ("PLAT-33513") and project ("PLAT")
         if (ctx.issueKey) issueKey = ctx.issueKey;
         if (ctx.projectKey) projectKey = ctx.projectKey;
         if (scope && issueKey) scope.issueKeyHint = issueKey;
@@ -413,11 +485,12 @@ export class LockSmithExecutor implements AgentExecutor {
         schemaSql = ctx.schemaSql;
         sourceName = ctx.sourceName;
         attachmentsRead = ctx.attachmentsRead;
+        skippedAttachments = ctx.skippedAttachments;
         githubUrlsFetched = ctx.githubUrlsFetched;
+        skippedGithubUrls = ctx.skippedGithubUrls;
       }
     }
 
-    // Fallback: direct text extraction (e.g. Rovo Chat or no Jira read token)
     if (!migrationSql) {
       const extracted = extractSqlFromText(
         [invocation.text, invocation.commentBody ?? ''].filter(Boolean).join('\n'),
@@ -437,6 +510,7 @@ export class LockSmithExecutor implements AgentExecutor {
         tenantId,
         issueKey,
         projectKey,
+        pgVersion: invocation.pgVersion,
         stage: 'awaiting_sql',
         sourceName: 'pending.sql',
         migrationSql: '',
@@ -454,10 +528,16 @@ export class LockSmithExecutor implements AgentExecutor {
           `### LockSmith Ready (${issueKey || 'Migration Audit'})`,
           '',
           'No PostgreSQL DDL migration was found in this ticket description, comments, or `.sql` attachments yet.',
+          ...(skippedAttachments.length > 0
+            ? ['', `Skipped oversized/extra attachments: ${skippedAttachments.join(', ')}`]
+            : []),
+          ...(skippedGithubUrls.length > 0
+            ? ['', `Could not fetch or rejected external URL(s): ${skippedGithubUrls.join(', ')}`]
+            : []),
           '',
           'To run the lock-cascade audit, reply with one of:',
           '- Paste your PostgreSQL migration inside a fenced ````sql` block.',
-          '- Attach a `.sql` migration file (and optional `schema.sql`) to this ticket and reply `audit`.',
+          '- Attach a `.sql` migration file (and optional `schema.sql`, up to 256 KB each) to this ticket and reply `audit`.',
           '- Paste a public `raw.githubusercontent.com` `.sql` URL.',
           '- Or reply **`sample`** to audit the built-in billing production outage migration.',
         ].join('\n'),
@@ -466,7 +546,6 @@ export class LockSmithExecutor implements AgentExecutor {
       return;
     }
 
-    // Run 100% deterministic PostgreSQL 14-17 DDL Lock & Rewrite Engine
     const report: AuditReport = analyzeMigration(migrationSql, {
       pgVersion: invocation.pgVersion,
       schemaSql,
@@ -485,8 +564,14 @@ export class LockSmithExecutor implements AgentExecutor {
         ...(attachmentsRead.length > 0
           ? [`- Attachments read: ${attachmentsRead.join(', ')}`]
           : []),
+        ...(skippedAttachments.length > 0
+          ? [`- Attachments skipped: ${skippedAttachments.join(', ')}`]
+          : []),
         ...(githubUrlsFetched.length > 0
           ? [`- GitHub raw SQL fetched: ${githubUrlsFetched.join(', ')}`]
+          : []),
+        ...(skippedGithubUrls.length > 0
+          ? [`- External SQL URLs skipped: ${skippedGithubUrls.join(', ')}`]
           : []),
         '</details>',
       ].join('\n'),
@@ -500,6 +585,7 @@ export class LockSmithExecutor implements AgentExecutor {
       tenantId,
       issueKey,
       projectKey,
+      pgVersion: invocation.pgVersion,
       stage: nextStage,
       sourceName,
       migrationSql,

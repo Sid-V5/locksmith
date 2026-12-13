@@ -1,4 +1,5 @@
 import {
+  formatTokenIdent,
   normalizeIdentifier,
   readQualifiedName,
   splitTopLevelCommas,
@@ -7,20 +8,45 @@ import {
 } from './tokenizer.js';
 import type { ForeignKeyDef, SchemaCatalog, TableSchema, Token } from './types.js';
 
-function ensureTable(catalog: SchemaCatalog, tableName: string): TableSchema {
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+export function ensureTable(
+  catalog: SchemaCatalog,
+  tableName: string,
+  sqlName?: string,
+): TableSchema {
   const key = normalizeIdentifier(tableName);
-  if (!catalog.tables[key]) {
+  if (!hasOwn(catalog.tables, key)) {
     catalog.tables[key] = {
       name: key,
-      columns: {},
-      primaryKey: 'id',
+      sqlName: sqlName || key,
+      columns: Object.create(null) as Record<string, TableSchema['columns'][string]>,
+      primaryKeyColumns: [],
+      primaryKey: null,
       checkNotNullColumns: [],
+      checkNotNullConstraints: [],
     };
   }
   return catalog.tables[key];
 }
 
-function addForeignKey(catalog: SchemaCatalog, fk: ForeignKeyDef): void {
+export function getTable(catalog: SchemaCatalog, tableName: string): TableSchema | undefined {
+  const key = normalizeIdentifier(tableName);
+  return hasOwn(catalog.tables, key) ? catalog.tables[key] : undefined;
+}
+
+export function getColumn(
+  table: TableSchema | undefined,
+  colName: string,
+): TableSchema['columns'][string] | undefined {
+  if (!table) return undefined;
+  const key = normalizeIdentifier(colName);
+  return hasOwn(table.columns, key) ? table.columns[key] : undefined;
+}
+
+export function addForeignKey(catalog: SchemaCatalog, fk: ForeignKeyDef): void {
   const exists = catalog.foreignKeys.some(
     (item) =>
       item.fromTable === fk.fromTable &&
@@ -45,8 +71,7 @@ function findMatchingParen(tokens: Token[], openIdx: number): number {
   return tokens.length - 1;
 }
 
-function extractCheckNotNullColumn(checkTokens: Token[]): string | null {
-  // Matches patterns like: (col IS NOT NULL) or ((col IS NOT NULL))
+export function extractCheckNotNullColumn(checkTokens: Token[]): string | null {
   let inner = checkTokens;
   while (
     inner.length >= 2 &&
@@ -67,13 +92,62 @@ function extractCheckNotNullColumn(checkTokens: Token[]): string | null {
   return null;
 }
 
+function registerCheckNotNull(
+  table: TableSchema,
+  constraintName: string,
+  col: string,
+  validated: boolean,
+): void {
+  const existing = table.checkNotNullConstraints.find(
+    (c) => c.constraintName === constraintName && c.columnName === col,
+  );
+  if (existing) {
+    existing.validated = existing.validated || validated;
+  } else {
+    table.checkNotNullConstraints.push({
+      constraintName,
+      columnName: col,
+      validated,
+    });
+  }
+  if (validated && !table.checkNotNullColumns.includes(col)) {
+    table.checkNotNullColumns.push(col);
+  }
+}
+
+export function markCheckConstraintValidated(table: TableSchema, constraintName: string): void {
+  const norm = normalizeIdentifier(constraintName);
+  for (const c of table.checkNotNullConstraints) {
+    if (c.constraintName === norm) {
+      c.validated = true;
+      if (!table.checkNotNullColumns.includes(c.columnName)) {
+        table.checkNotNullColumns.push(c.columnName);
+      }
+    }
+  }
+}
+
+export function dropCheckConstraintFromTable(table: TableSchema, constraintName: string): void {
+  const norm = normalizeIdentifier(constraintName);
+  table.checkNotNullConstraints = table.checkNotNullConstraints.filter(
+    (c) => c.constraintName !== norm,
+  );
+  table.checkNotNullColumns = Array.from(
+    new Set(table.checkNotNullConstraints.filter((c) => c.validated).map((c) => c.columnName)),
+  );
+}
+
 function parseCreateTable(
   tokens: Token[],
   catalog: SchemaCatalog,
   source: 'schema' | 'migration',
 ): void {
-  let idx = 2; // after CREATE [TEMP|UNLOGGED] TABLE
-  if (tokens[1]?.upper === 'TEMP' || tokens[1]?.upper === 'TEMPORARY' || tokens[1]?.upper === 'UNLOGGED') {
+  let idx = 2;
+  if (
+    tokens[1]?.upper === 'TEMP' ||
+    tokens[1]?.upper === 'TEMPORARY' ||
+    tokens[1]?.upper === 'UNLOGGED'
+  ) {
     idx = 3;
   }
   if (
@@ -86,7 +160,7 @@ function parseCreateTable(
   const tableRef = readQualifiedName(tokens, idx);
   if (!tableRef) return;
 
-  const table = ensureTable(catalog, tableRef.fullName);
+  const table = ensureTable(catalog, tableRef.fullName, tableRef.sqlName);
   const openIdx = tokens.findIndex((t, i) => i >= tableRef.nextIndex && t.value === '(');
   if (openIdx === -1) return;
   const closeIdx = findMatchingParen(tokens, openIdx);
@@ -104,16 +178,28 @@ function parseCreateTable(
     }
 
     const head = item[cursor]?.upper;
-    // Table-level PRIMARY KEY (col, ...)
+    // Table-level PRIMARY KEY (col1, col2, ...)
     if (head === 'PRIMARY' && item[cursor + 1]?.upper === 'KEY') {
       const pkOpen = item.findIndex((t, i) => i > cursor && t.value === '(');
-      if (pkOpen !== -1 && item[pkOpen + 1]) {
-        table.primaryKey = normalizeIdentifier(item[pkOpen + 1].value);
+      if (pkOpen !== -1) {
+        const pkClose = findMatchingParen(item, pkOpen);
+        const pkCols = splitTopLevelCommas(item.slice(pkOpen + 1, pkClose))
+          .map((part) => (part[0] ? normalizeIdentifier(part[0].value) : ''))
+          .filter(Boolean);
+        table.primaryKeyColumns = pkCols;
+        table.primaryKey = pkCols.length === 1 ? pkCols[0] : null;
+        for (const pkCol of pkCols) {
+          const existingCol = getColumn(table, pkCol);
+          if (existingCol) {
+            existingCol.isPrimaryKey = true;
+            existingCol.nullable = false;
+          }
+        }
       }
       continue;
     }
 
-    // Table-level FOREIGN KEY (col) REFERENCES target(col)
+    // Table-level FOREIGN KEY (col, ...) REFERENCES target(col, ...)
     if (head === 'FOREIGN' && item[cursor + 1]?.upper === 'KEY') {
       const fkOpen = item.findIndex((t, i) => i > cursor && t.value === '(');
       const fkClose = fkOpen !== -1 ? findMatchingParen(item, fkOpen) : -1;
@@ -125,7 +211,7 @@ function parseCreateTable(
       if (fromCol && refIdx !== -1) {
         const targetRef = readQualifiedName(item, refIdx + 1);
         if (targetRef) {
-          ensureTable(catalog, targetRef.fullName);
+          ensureTable(catalog, targetRef.fullName, targetRef.sqlName);
           let toCol = 'id';
           if (item[targetRef.nextIndex]?.value === '(' && item[targetRef.nextIndex + 1]) {
             toCol = normalizeIdentifier(item[targetRef.nextIndex + 1].value);
@@ -153,8 +239,13 @@ function parseCreateTable(
         const hasNotValid = item.some(
           (t, i) => t.upper === 'NOT' && item[i + 1]?.upper === 'VALID',
         );
-        if (notNullCol && !hasNotValid && !table.checkNotNullColumns.includes(notNullCol)) {
-          table.checkNotNullColumns.push(notNullCol);
+        if (notNullCol) {
+          registerCheckNotNull(
+            table,
+            constraintName || `chk_${table.name}_${notNullCol}_not_null`,
+            notNullCol,
+            !hasNotValid,
+          );
         }
       }
       continue;
@@ -166,6 +257,7 @@ function parseCreateTable(
 
     // Column definition: col_name data_type [constraints...]
     const colName = normalizeIdentifier(item[0].value);
+    const colSqlName = formatTokenIdent(item[0]);
     const constraintKeywords = new Set([
       'NOT',
       'NULL',
@@ -193,30 +285,62 @@ function parseCreateTable(
 
     const dataType = tokensToSql(typeTokens).toLowerCase() || 'unknown';
     const rest = item.slice(i);
-    const isNotNull = rest.some((t, idx2) => t.upper === 'NOT' && rest[idx2 + 1]?.upper === 'NULL');
+    const isNotNull = rest.some(
+      (t, idx2) => t.upper === 'NOT' && rest[idx2 + 1]?.upper === 'NULL',
+    );
     const isPrimaryKey = rest.some(
       (t, idx2) => t.upper === 'PRIMARY' && rest[idx2 + 1]?.upper === 'KEY',
     );
-    const hasDefault = rest.some((t) => t.upper === 'DEFAULT');
+    const defaultIdx = rest.findIndex((t) => t.upper === 'DEFAULT');
+    const hasDefault = defaultIdx !== -1;
+
+    let defaultSql: string | undefined;
+    if (defaultIdx !== -1) {
+      const exprTokens: Token[] = [];
+      let d = 0;
+      for (let j = defaultIdx + 1; j < rest.length; j++) {
+        if (rest[j].value === '(') d++;
+        else if (rest[j].value === ')') d = Math.max(0, d - 1);
+        if (d === 0 && constraintKeywords.has(rest[j].upper)) break;
+        exprTokens.push(rest[j]);
+      }
+      defaultSql = tokensToSql(exprTokens) || undefined;
+    }
 
     if (isPrimaryKey) {
+      table.primaryKeyColumns = [colName];
       table.primaryKey = colName;
     }
 
     table.columns[colName] = {
       name: colName,
+      sqlName: colSqlName,
       dataType,
       nullable: !(isNotNull || isPrimaryKey),
       hasDefault,
+      defaultSql,
       isPrimaryKey,
     };
+
+    // Inline CHECK (...) on column
+    const inlineChkIdx = rest.findIndex((t) => t.upper === 'CHECK');
+    if (inlineChkIdx !== -1) {
+      const chkOpen = rest.findIndex((t, idx2) => idx2 > inlineChkIdx && t.value === '(');
+      if (chkOpen !== -1) {
+        const chkClose = findMatchingParen(rest, chkOpen);
+        const nnCol = extractCheckNotNullColumn(rest.slice(chkOpen, chkClose + 1));
+        if (nnCol) {
+          registerCheckNotNull(table, `chk_${table.name}_${nnCol}_inline`, nnCol, true);
+        }
+      }
+    }
 
     // Inline REFERENCES target(col)
     const refIdx = rest.findIndex((t) => t.upper === 'REFERENCES');
     if (refIdx !== -1) {
       const targetRef = readQualifiedName(rest, refIdx + 1);
       if (targetRef) {
-        ensureTable(catalog, targetRef.fullName);
+        ensureTable(catalog, targetRef.fullName, targetRef.sqlName);
         let toCol = 'id';
         if (rest[targetRef.nextIndex]?.value === '(' && rest[targetRef.nextIndex + 1]) {
           toCol = normalizeIdentifier(rest[targetRef.nextIndex + 1].value);
@@ -239,7 +363,7 @@ function parseAlterTableSchemaHints(
   catalog: SchemaCatalog,
   source: 'schema' | 'migration',
 ): void {
-  let idx = 2; // after ALTER TABLE
+  let idx = 2;
   if (tokens[idx]?.upper === 'IF' && tokens[idx + 1]?.upper === 'EXISTS') {
     idx += 2;
   }
@@ -248,11 +372,25 @@ function parseAlterTableSchemaHints(
   }
   const tableRef = readQualifiedName(tokens, idx);
   if (!tableRef) return;
-  const table = ensureTable(catalog, tableRef.fullName);
+  const table = ensureTable(catalog, tableRef.fullName, tableRef.sqlName);
 
   const actions = splitTopLevelCommas(tokens.slice(tableRef.nextIndex));
   for (const action of actions) {
-    if (action[0]?.upper !== 'ADD') continue;
+    const a0 = action[0]?.upper;
+    const a1 = action[1]?.upper;
+
+    if (a0 === 'VALIDATE' && a1 === 'CONSTRAINT' && action[2]) {
+      markCheckConstraintValidated(table, action[2].value);
+      continue;
+    }
+    if (a0 === 'DROP' && a1 === 'CONSTRAINT') {
+      let cIdx = 2;
+      if (action[cIdx]?.upper === 'IF' && action[cIdx + 1]?.upper === 'EXISTS') cIdx += 2;
+      if (action[cIdx]) dropCheckConstraintFromTable(table, action[cIdx].value);
+      continue;
+    }
+
+    if (a0 !== 'ADD') continue;
     let cursor = 1;
     let constraintName = '';
     if (action[cursor]?.upper === 'CONSTRAINT' && action[cursor + 1]) {
@@ -270,7 +408,7 @@ function parseAlterTableSchemaHints(
       if (fromCol && refIdx !== -1) {
         const targetRef = readQualifiedName(action, refIdx + 1);
         if (targetRef) {
-          ensureTable(catalog, targetRef.fullName);
+          ensureTable(catalog, targetRef.fullName, targetRef.sqlName);
           let toCol = 'id';
           if (action[targetRef.nextIndex]?.value === '(' && action[targetRef.nextIndex + 1]) {
             toCol = normalizeIdentifier(action[targetRef.nextIndex + 1].value);
@@ -294,12 +432,16 @@ function parseAlterTableSchemaHints(
         const hasNotValid = action.some(
           (t, i) => t.upper === 'NOT' && action[i + 1]?.upper === 'VALID',
         );
-        if (col && !hasNotValid && !table.checkNotNullColumns.includes(col)) {
-          table.checkNotNullColumns.push(col);
+        if (col) {
+          registerCheckNotNull(
+            table,
+            constraintName || `chk_${table.name}_${col}_not_null`,
+            col,
+            !hasNotValid,
+          );
         }
       }
     } else {
-      // Inline REFERENCES in ADD [COLUMN] col type REFERENCES target(col)
       const refIdx = action.findIndex((t) => t.upper === 'REFERENCES');
       if (refIdx !== -1) {
         let colIdx = 1;
@@ -314,7 +456,7 @@ function parseAlterTableSchemaHints(
         const fromCol = action[colIdx] ? normalizeIdentifier(action[colIdx].value) : '';
         const targetRef = readQualifiedName(action, refIdx + 1);
         if (fromCol && targetRef) {
-          ensureTable(catalog, targetRef.fullName);
+          ensureTable(catalog, targetRef.fullName, targetRef.sqlName);
           let toCol = 'id';
           if (action[targetRef.nextIndex]?.value === '(' && action[targetRef.nextIndex + 1]) {
             toCol = normalizeIdentifier(action[targetRef.nextIndex + 1].value);
@@ -333,12 +475,18 @@ function parseAlterTableSchemaHints(
   }
 }
 
+/**
+ * Builds the initial schema catalog strictly from schemaSql (or optionally
+ * includes migrationSql when called directly by schema-only utilities).
+ * During migration analysis, migration statements update the catalog chronologically
+ * so future statements never leak backward to earlier checks.
+ */
 export function buildSchemaCatalog(
   schemaSql: string | undefined,
-  migrationSql: string,
+  migrationSql = '',
 ): SchemaCatalog {
   const catalog: SchemaCatalog = {
-    tables: {},
+    tables: Object.create(null) as Record<string, TableSchema>,
     foreignKeys: [],
   };
 
@@ -363,7 +511,7 @@ export function buildSchemaCatalog(
   if (schemaSql && schemaSql.trim().length > 0) {
     ingest(schemaSql, 'schema');
   }
-  if (migrationSql.trim().length > 0) {
+  if (migrationSql && migrationSql.trim().length > 0) {
     ingest(migrationSql, 'migration');
   }
 

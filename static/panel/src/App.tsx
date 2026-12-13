@@ -8,6 +8,8 @@ import {
 } from '@locksmith/core';
 import { CascadeGraphSvg } from './CascadeGraphSvg';
 
+const MAX_UPLOAD_BYTES = 256 * 1024;
+
 async function invokeForge<T>(fnKey: string, payload?: Record<string, unknown>): Promise<T> {
   const bridge = await import('@forge/bridge');
   return bridge.invoke<T>(fnKey, payload);
@@ -35,6 +37,7 @@ interface PanelContextResponse {
     schemaSql: string;
     sourceName: string;
     attachmentNames: string[];
+    skippedAttachments?: string[];
   } | null;
 }
 
@@ -87,6 +90,13 @@ export const App: React.FC = () => {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inForge = isRunningInsideForgeIframe();
+  const canAutoRewrite = report.plan.applicable && !report.failClosed;
+
+  useEffect(() => {
+    if (!canAutoRewrite && graphMode === 'after') {
+      setGraphMode('before');
+    }
+  }, [canAutoRewrite, graphMode]);
 
   useEffect(() => {
     if (!inForge) return;
@@ -117,11 +127,12 @@ export const App: React.FC = () => {
             sourceName: ctx.detectedSql.sourceName || 'issue-migration.sql',
           });
           setReport(nextReport);
+          const skipped = ctx.detectedSql.skippedAttachments ?? [];
           setStatusMessage({
-            tone: 'info',
+            tone: skipped.length > 0 ? 'error' : 'info',
             text:
               ctx.detectedSql.attachmentNames.length > 0
-                ? `Loaded attached SQL: ${ctx.detectedSql.attachmentNames.join(', ')}`
+                ? `Loaded attached SQL: ${ctx.detectedSql.attachmentNames.join(', ')}${skipped.length > 0 ? ` (skipped: ${skipped.join(', ')})` : ''}`
                 : `Extracted SQL from ${ctx.issueKey} description.`,
           });
         }
@@ -200,8 +211,13 @@ export const App: React.FC = () => {
     let nextMigration = migrationSql;
     let nextSchema = schemaSql;
     let nextSource = sourceName;
+    const rejected: string[] = [];
 
     for (const file of Array.from(files).slice(0, 4)) {
+      if (file.size > MAX_UPLOAD_BYTES) {
+        rejected.push(`${file.name} (>256KB limit)`);
+        continue;
+      }
       const content = await file.text();
       if (/schema/i.test(file.name)) {
         nextSchema = content;
@@ -211,6 +227,14 @@ export const App: React.FC = () => {
       }
     }
 
+    if (rejected.length > 0) {
+      setStatusMessage({
+        tone: 'error',
+        text: `Skipped oversized SQL file(s): ${rejected.join(', ')}. Split files under 256 KB to guarantee full parsing.`,
+      });
+      if (nextMigration === migrationSql && nextSchema === schemaSql) return;
+    }
+
     setMigrationSql(nextMigration);
     setSchemaSql(nextSchema);
     setSourceName(nextSource);
@@ -218,6 +242,13 @@ export const App: React.FC = () => {
   };
 
   const handleCreateSubtasks = async () => {
+    if (!canAutoRewrite) {
+      setStatusMessage({
+        tone: 'error',
+        text: 'Option A is disabled for fail-closed or non-rewritable DDL. Use Option B or Option C.',
+      });
+      return;
+    }
     setActionBusy('A');
     setStatusMessage(null);
     try {
@@ -225,6 +256,7 @@ export const App: React.FC = () => {
         const res = await invokeForge<{
           ok: boolean;
           alreadyExisted?: boolean;
+          partial?: boolean;
           createdSubtasks?: { key: string; summary: string }[];
           error?: string;
         }>('createExpandContractSubtasks', {
@@ -233,8 +265,10 @@ export const App: React.FC = () => {
           pgVersion,
           sourceName,
         });
-        if (res?.ok && res.createdSubtasks && res.createdSubtasks.length > 0) {
+        if (res?.createdSubtasks && res.createdSubtasks.length > 0) {
           setCreatedSubtasks(res.createdSubtasks);
+        }
+        if (res?.ok && res.createdSubtasks && res.createdSubtasks.length > 0) {
           setGraphMode('after');
           setStatusMessage({
             tone: 'success',
@@ -249,15 +283,14 @@ export const App: React.FC = () => {
           text: res?.error || 'Could not create Jira sub-tasks in this project.',
         });
       } else {
-        const preview = report.plan.phases.map((p, idx) => ({
-          key: `PREVIEW-${idx + 1}`,
+        const preview = report.plan.phases.map((p) => ({
+          key: `Phase ${p.phaseNumber}/3`,
           summary: p.subtaskSummary,
         }));
         setCreatedSubtasks(preview);
-        setGraphMode('after');
         setStatusMessage({
-          tone: 'success',
-          text: 'Preview mode: synthesized 3 sequenced Expand-Contract sub-task payloads.',
+          tone: 'info',
+          text: 'Standalone preview: generated 3 Expand-Contract sub-task payloads. Open inside Jira to create linked sub-tasks.',
         });
       }
     } finally {
@@ -283,18 +316,18 @@ export const App: React.FC = () => {
             text:
               decision === 'B'
                 ? 'Option B applied: posted SET lock_timeout = 2s guardrail SQL comment to this issue.'
-                : 'Option C logged: recorded accountable DBA maintenance-window waiver on this issue.',
+                : 'Option C logged: recorded accountable DBA maintenance-window waiver template on this issue.',
           });
           return;
         }
         setStatusMessage({ tone: 'error', text: res?.error || 'Could not record decision on issue.' });
       } else {
         setStatusMessage({
-          tone: 'success',
+          tone: 'info',
           text:
             decision === 'B'
-              ? 'Preview mode: generated SET lock_timeout = 2s and statement_timeout = 30s guardrail wrapper.'
-              : 'Preview mode: generated accountable DBA maintenance-window waiver record.',
+              ? 'Standalone preview: generated SET lock_timeout = 2s and statement_timeout = 30s guardrail wrapper.'
+              : 'Standalone preview: generated accountable DBA maintenance-window waiver template.',
         });
       }
     } finally {
@@ -312,6 +345,22 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleDownloadSql = (filename: string, content: string) => {
+    try {
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      // Download blocked in sandbox
+    }
+  };
+
   const activeArtifact =
     activePhase === 'B'
       ? {
@@ -325,8 +374,8 @@ export const App: React.FC = () => {
         ? {
             filename: 'dba_waiver.txt',
             title: 'Option C: Accountable DBA Maintenance-Window Waiver',
-            deployOrderNote: 'Recorded on this Jira ticket with approving Atlassian accountId and timestamp.',
-            badgeText: 'Audit Trail Record',
+            deployOrderNote: 'Recorded on this Jira ticket; DBA approver must complete window and rollback fields.',
+            badgeText: 'Audit Trail Template',
             sql: report.plan.waiverTemplate,
           }
         : (() => {
@@ -340,18 +389,10 @@ export const App: React.FC = () => {
             };
           })();
 
-  const displayedVerdict =
-    graphMode === 'after' && report.plan.applicable
-      ? report.postRewriteVerdict
-      : report.verdict;
-  const displayedScore =
-    graphMode === 'after' && report.plan.applicable
-      ? report.postRewriteSafetyScore
-      : report.safetyScore;
-  const displayedLock =
-    graphMode === 'after' && report.plan.applicable
-      ? report.postRewriteHighestLock
-      : report.highestLock;
+  const showingAfter = graphMode === 'after' && canAutoRewrite;
+  const displayedVerdict = showingAfter ? report.postRewriteVerdict : report.verdict;
+  const displayedScore = showingAfter ? report.postRewriteSafetyScore : report.safetyScore;
+  const displayedLock = showingAfter ? report.postRewriteHighestLock : report.highestLock;
 
   return (
     <div
@@ -397,11 +438,11 @@ export const App: React.FC = () => {
         <div className="ls-header-meta">
           {a2aSynced && <span className="ls-pill ls-pill-blue">Synced with @LockSmith A2A</span>}
           <span className={verdictPillClass(displayedVerdict)} data-testid="verdict-badge">
-            {displayedVerdict}
+            {showingAfter ? `Phase 1 ${displayedVerdict}` : displayedVerdict}
           </span>
           <span className="ls-pill ls-pill-neutral" data-testid="score-badge">
-            {graphMode === 'after' && report.plan.applicable
-              ? `Score ${report.safetyScore} -> ${displayedScore}/100`
+            {showingAfter
+              ? `Phase 1 Score ${report.safetyScore} -> ${displayedScore}/100`
               : `Score ${displayedScore}/100`}
           </span>
           <span
@@ -548,7 +589,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="ls-seg-btn"
-              aria-pressed={graphMode === 'before'}
+              aria-pressed={!showingAfter}
               onClick={() => setGraphMode('before')}
               data-testid="graph-before-btn"
             >
@@ -557,15 +598,21 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="ls-seg-btn"
-              aria-pressed={graphMode === 'after'}
+              aria-pressed={showingAfter}
+              disabled={!canAutoRewrite}
+              title={
+                canAutoRewrite
+                  ? 'Inspect Phase 1 Expand-Contract lock reduction'
+                  : 'Disabled because this migration requires manual DBA review'
+              }
               onClick={() => setGraphMode('after')}
               data-testid="graph-after-btn"
             >
-              After Expand-Contract
+              After Expand-Contract (Phase 1)
             </button>
           </div>
         </div>
-        <CascadeGraphSvg graph={report.cascadeGraph} mode={graphMode} />
+        <CascadeGraphSvg graph={report.cascadeGraph} mode={showingAfter ? 'after' : 'before'} />
       </section>
 
       {/* Tabbed Results Workspace */}
@@ -639,6 +686,14 @@ export const App: React.FC = () => {
 
           {activeTab === 'phases' && (
             <div>
+              {!canAutoRewrite && (
+                <div className="ls-banner ls-banner-error" style={{ marginBottom: 10 }}>
+                  {report.failClosed
+                    ? 'Fail-closed safety gate active: automated Option A 3-phase rewrite is withheld until a DBA reviews the flagged statements. Use Option B (lock_timeout wrapper) or Option C (DBA waiver).'
+                    : report.plan.summary}
+                </div>
+              )}
+
               <div className="ls-phase-tabs">
                 <div className="ls-segmented" role="group" aria-label="Expand-Contract phase selector">
                   {report.plan.phases.map((p, idx) => (
@@ -672,20 +727,31 @@ export const App: React.FC = () => {
                     Option C Waiver
                   </button>
                 </div>
-                <button
-                  type="button"
-                  className="ls-btn"
-                  onClick={() => void handleCopySql(activeArtifact.sql)}
-                >
-                  {copiedPhase ? 'Copied' : `Copy ${activeArtifact.filename}`}
-                </button>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="ls-btn"
+                    onClick={() => void handleCopySql(activeArtifact.sql)}
+                  >
+                    {copiedPhase ? 'Copied' : `Copy ${activeArtifact.filename}`}
+                  </button>
+                  <button
+                    type="button"
+                    className="ls-btn"
+                    onClick={() => handleDownloadSql(activeArtifact.filename, activeArtifact.sql)}
+                  >
+                    Download
+                  </button>
+                </div>
               </div>
 
               <div className="ls-phase-meta">
                 <span>
                   <strong>{activeArtifact.title}:</strong> {activeArtifact.deployOrderNote}
                 </span>
-                <span className="ls-pill ls-pill-green">{activeArtifact.badgeText}</span>
+                <span className={canAutoRewrite ? 'ls-pill ls-pill-green' : 'ls-pill ls-pill-amber'}>
+                  {activeArtifact.badgeText}
+                </span>
               </div>
 
               <pre className="ls-sql-pre" data-testid="phase-sql-output">
@@ -700,13 +766,20 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="ls-btn ls-btn-primary"
-                    disabled={actionBusy !== null}
+                    disabled={actionBusy !== null || !canAutoRewrite}
+                    title={
+                      canAutoRewrite
+                        ? 'Create 3 sequenced Jira sub-tasks for Expand, Backfill, and Contract'
+                        : 'Disabled because this migration requires manual DBA review (fail-closed)'
+                    }
                     onClick={() => void handleCreateSubtasks()}
                     data-testid="option-a-btn"
                   >
-                    {actionBusy === 'A'
-                      ? 'Creating 3 Sub-Tasks...'
-                      : 'Option A: Create 3 Sequenced Sub-Tasks'}
+                    {!canAutoRewrite
+                      ? 'Option A Disabled (Manual Review)'
+                      : actionBusy === 'A'
+                        ? 'Creating 3 Sub-Tasks...'
+                        : 'Option A: Create 3 Sequenced Sub-Tasks'}
                   </button>
                   <button
                     type="button"
@@ -747,7 +820,7 @@ export const App: React.FC = () => {
               <div>
                 <div className="ls-field-label">
                   <span>Migration SQL ({sourceName})</span>
-                  <span>Drop any .sql file anywhere on panel</span>
+                  <span>Drop any .sql file anywhere on panel (max 256 KB)</span>
                 </div>
                 <textarea
                   aria-label="Migration SQL"

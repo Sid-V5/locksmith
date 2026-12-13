@@ -11,29 +11,23 @@ export type LockLevel =
   | 'EXCLUSIVE'
   | 'ACCESS EXCLUSIVE';
 
+export const LOCK_RANK: Record<LockLevel, number> = {
+  NONE: 0,
+  'ACCESS SHARE': 1,
+  'ROW SHARE': 2,
+  'ROW EXCLUSIVE': 3,
+  'SHARE UPDATE EXCLUSIVE': 4,
+  SHARE: 5,
+  'SHARE ROW EXCLUSIVE': 6,
+  EXCLUSIVE: 7,
+  'ACCESS EXCLUSIVE': 8,
+};
+
 export type Severity = 'SAFE' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 
 export type Verdict = 'SAFE' | 'WARN' | 'BLOCK';
 
 export type NodeTone = 'crimson' | 'amber' | 'blue' | 'green';
-
-export type StatementKind =
-  | 'ALTER_TABLE'
-  | 'CREATE_INDEX'
-  | 'DROP_INDEX'
-  | 'CREATE_TABLE'
-  | 'DROP_TABLE'
-  | 'TRUNCATE'
-  | 'VACUUM_FULL'
-  | 'CLUSTER'
-  | 'REINDEX'
-  | 'LOCK_TABLE'
-  | 'ALTER_TYPE'
-  | 'DYNAMIC_DDL'
-  | 'TRANSACTION_CONTROL'
-  | 'SET_CONFIG'
-  | 'DML'
-  | 'UNKNOWN_DDL';
 
 export interface BlockedOperations {
   reads: boolean;
@@ -51,20 +45,13 @@ export interface Token {
   column: number;
 }
 
-export interface ParsedStatement {
-  index: number;
-  rawSql: string;
-  lineStart: number;
-  lineEnd: number;
-  tokens: Token[];
-  kind: StatementKind;
-}
-
 export interface ColumnDef {
   name: string;
+  sqlName: string;
   dataType: string;
   nullable: boolean;
   hasDefault: boolean;
+  defaultSql?: string;
   isPrimaryKey: boolean;
 }
 
@@ -77,16 +64,31 @@ export interface ForeignKeyDef {
   source: 'schema' | 'migration';
 }
 
+export interface CheckNotNullConstraint {
+  constraintName: string;
+  columnName: string;
+  validated: boolean;
+}
+
 export interface TableSchema {
   name: string;
+  sqlName: string;
   columns: Record<string, ColumnDef>;
-  primaryKey: string;
+  primaryKeyColumns: string[];
+  primaryKey: string | null;
   checkNotNullColumns: string[];
+  checkNotNullConstraints: CheckNotNullConstraint[];
 }
 
 export interface SchemaCatalog {
   tables: Record<string, TableSchema>;
   foreignKeys: ForeignKeyDef[];
+}
+
+export interface PassthroughDdl {
+  sql: string;
+  runInTransaction: boolean;
+  lockLevel: LockLevel;
 }
 
 export interface Finding {
@@ -96,21 +98,34 @@ export interface Finding {
   severity: Severity;
   lockLevel: LockLevel;
   tableName: string | null;
+  tableSqlName?: string;
   secondaryTables: string[];
   columnName?: string;
+  columnSqlName?: string;
   constraintName?: string;
+  constraintSqlName?: string;
   indexName?: string;
+  indexSqlName?: string;
   newDataType?: string;
   oldDataType?: string;
+  usingExpression?: string;
   defaultExpression?: string;
+  generatedExpression?: string;
   checkExpression?: string;
   fkTargetTable?: string;
   fkTargetColumn?: string;
+  fkDefinitionSql?: string;
   indexColumns?: string;
   indexMethod?: string;
+  indexInclude?: string;
   indexWhere?: string;
   indexUnique?: boolean;
   wasNotNull?: boolean;
+  hasNotNull?: boolean;
+  dropCascade?: boolean;
+  isSerialType?: boolean;
+  sequenceName?: string;
+  concurrentStmtKind?: 'CREATE_INDEX' | 'DROP_INDEX' | 'REINDEX' | 'DETACH_PARTITION';
   lineStart: number;
   lineEnd: number;
   sqlSnippet: string;

@@ -1,27 +1,17 @@
-import type {
-  CascadeEdge,
-  CascadeGraph,
-  CascadeNode,
-  Finding,
-  LockLevel,
-  NodeTone,
-  SchemaCatalog,
+import { getTable } from './schema.js';
+import {
+  LOCK_RANK,
+  type CascadeEdge,
+  type CascadeGraph,
+  type CascadeNode,
+  type Finding,
+  type LockLevel,
+  type NodeTone,
+  type SchemaCatalog,
 } from './types.js';
 
-const LOCK_ORDER: Record<LockLevel, number> = {
-  NONE: 0,
-  'ACCESS SHARE': 1,
-  'ROW SHARE': 2,
-  'ROW EXCLUSIVE': 3,
-  'SHARE UPDATE EXCLUSIVE': 4,
-  SHARE: 5,
-  'SHARE ROW EXCLUSIVE': 6,
-  EXCLUSIVE: 7,
-  'ACCESS EXCLUSIVE': 8,
-};
-
 function maxLock(a: LockLevel, b: LockLevel): LockLevel {
-  return LOCK_ORDER[a] >= LOCK_ORDER[b] ? a : b;
+  return LOCK_RANK[a] >= LOCK_RANK[b] ? a : b;
 }
 
 function toneForLock(lock: LockLevel, isCascade = false): NodeTone {
@@ -33,17 +23,25 @@ function toneForLock(lock: LockLevel, isCascade = false): NodeTone {
 
 /**
  * Builds the Foreign-Key Lock Cascade Graph showing direct lock holders
- * (crimson/amber) and downstream/upstream tables stalled by FK lock queues
- * (amber), alongside the post-rewrite lock levels (green/blue) after
- * Expand-Contract synthesis.
+ * (crimson/amber) and downstream tables whose FK key-share validation (ROW SHARE)
+ * is blocked by parent EXCLUSIVE / ACCESS EXCLUSIVE locks (per PG lock conflict matrix),
+ * alongside post-rewrite lock levels after Expand-Contract synthesis.
  */
 export function buildCascadeGraph(
   catalog: SchemaCatalog,
   findings: Finding[],
 ): CascadeGraph {
-  const directLocks = new Map<string, { lock: LockLevel; findingIds: string[]; rewritable: boolean }>();
+  const directLocks = new Map<
+    string,
+    { lock: LockLevel; findingIds: string[]; rewritable: boolean }
+  >();
 
-  const recordDirect = (table: string, lock: LockLevel, findingId: string, rewritable: boolean) => {
+  const recordDirect = (
+    table: string,
+    lock: LockLevel,
+    findingId: string,
+    rewritable: boolean,
+  ) => {
     const existing = directLocks.get(table);
     if (!existing) {
       directLocks.set(table, { lock, findingIds: [findingId], rewritable });
@@ -75,7 +73,6 @@ export function buildCascadeGraph(
     }
   }
 
-  // Collect all known tables from catalog + findings
   const allTables = new Set<string>(Object.keys(catalog.tables));
   for (const t of directLocks.keys()) allTables.add(t);
   for (const fk of catalog.foreignKeys) {
@@ -83,8 +80,6 @@ export function buildCascadeGraph(
     allTables.add(fk.toTable);
   }
 
-  // Build adjacency: locking parent blocks child FK checks/writes (parent -> child)
-  // AND locking child with SHARE ROW EXCLUSIVE / ACCESS EXCLUSIVE impacts parent on FK creation.
   const incomingChildren = new Map<string, { child: string; fkIdx: number }[]>();
   catalog.foreignKeys.forEach((fk, fkIdx) => {
     const list = incomingChildren.get(fk.toTable) ?? [];
@@ -92,7 +87,9 @@ export function buildCascadeGraph(
     incomingChildren.set(fk.toTable, list);
   });
 
-  // BFS from directly locked tables (lock >= SHARE) across incoming FK children
+  // In PostgreSQL, child INSERT/UPDATE takes ROW SHARE (FOR KEY SHARE) on parent.
+  // ROW SHARE conflicts with EXCLUSIVE and ACCESS EXCLUSIVE on parent; SHARE ROW EXCLUSIVE
+  // on parent blocks concurrent parent writes and queues behind active FK transactions.
   const cascaded = new Map<
     string,
     { hop: number; reason: string; viaTable: string; lock: LockLevel }
@@ -100,7 +97,7 @@ export function buildCascadeGraph(
   const queue: { table: string; hop: number; rootLock: LockLevel }[] = [];
 
   for (const [table, info] of directLocks.entries()) {
-    if (LOCK_ORDER[info.lock] >= LOCK_ORDER.SHARE) {
+    if (LOCK_RANK[info.lock] >= LOCK_RANK['SHARE ROW EXCLUSIVE']) {
       queue.push({ table, hop: 0, rootLock: info.lock });
     }
   }
@@ -120,10 +117,13 @@ export function buildCascadeGraph(
       const nextHop = current.hop + 1;
       const prev = cascaded.get(child);
       if (!prev || nextHop < prev.hop) {
+        const directConflict = LOCK_RANK[current.rootLock] >= LOCK_RANK.EXCLUSIVE;
         const reason =
           nextHop === 1
-            ? `FK ${fk.fromTable}.${fk.fromColumn} -> ${fk.toTable}.${fk.toColumn} queues writes and key-share checks while ${current.table} holds ${current.rootLock}.`
-            : `Transitive lock queue (hop ${nextHop}) via ${current.table} from ${fk.fromColumn} -> ${fk.toTable}.${fk.toColumn}.`;
+            ? directConflict
+              ? `FK ${fk.fromTable}.${fk.fromColumn} -> ${fk.toTable}.${fk.toColumn} FOR KEY SHARE (ROW SHARE) directly conflicts with ${current.rootLock} on ${current.table}.`
+              : `FK ${fk.fromTable}.${fk.fromColumn} -> ${fk.toTable}.${fk.toColumn} faces lock-queue contention while ${current.table} holds ${current.rootLock}.`
+            : `Transitive lock-queue contention (hop ${nextHop}) via ${current.table} (${fk.fromColumn} -> ${fk.toTable}.${fk.toColumn}).`;
         cascaded.set(child, {
           hop: nextHop,
           reason,
@@ -144,21 +144,21 @@ export function buildCascadeGraph(
       cascadedEdgeIndexes.has(idx) ||
       Boolean(
         directParent &&
-          LOCK_ORDER[directParent.lock] >= LOCK_ORDER.SHARE,
+          LOCK_RANK[directParent.lock] >= LOCK_RANK['SHARE ROW EXCLUSIVE'],
       ) ||
       Boolean(
         fk.source === 'migration' &&
           directChild &&
-          LOCK_ORDER[directChild.lock] >= LOCK_ORDER['SHARE ROW EXCLUSIVE'],
+          LOCK_RANK[directChild.lock] >= LOCK_RANK['SHARE ROW EXCLUSIVE'],
       );
 
     let reason = `Foreign key ${fk.fromTable}.${fk.fromColumn} -> ${fk.toTable}.${fk.toColumn}`;
     if (cascadesLock && directParent) {
-      reason = `${directParent.lock} on ${fk.toTable} blocks FK key-share validation on ${fk.fromTable}.${fk.fromColumn}`;
+      reason = `${directParent.lock} on ${fk.toTable} impacts FK validation/writes on ${fk.fromTable}.${fk.fromColumn}`;
     } else if (cascadesLock && fk.source === 'migration') {
       reason = `Unvalidated ADD FOREIGN KEY locks both ${fk.fromTable} and ${fk.toTable}`;
     } else if (cascadesLock) {
-      reason = `Transitive lock-queue amplification from ${fk.toTable} to ${fk.fromTable}`;
+      reason = `Transitive lock-queue contention from ${fk.toTable} to ${fk.fromTable}`;
     }
 
     return {
@@ -176,7 +176,7 @@ export function buildCascadeGraph(
   const nodes: CascadeNode[] = Array.from(allTables)
     .sort()
     .map((table) => {
-      const colCount = Object.keys(catalog.tables[table]?.columns ?? {}).length;
+      const colCount = Object.keys(getTable(catalog, table)?.columns ?? {}).length;
       const direct = directLocks.get(table);
       if (direct) {
         const afterLock: LockLevel = direct.rewritable
@@ -225,12 +225,11 @@ export function buildCascadeGraph(
       };
     });
 
-  // Sort nodes for deterministic display: DIRECT_LOCK (highest lock first), then FK_CASCADE by hop, then SAFE
   const roleOrder = { DIRECT_LOCK: 0, FK_CASCADE: 1, SAFE: 2 };
   nodes.sort((a, b) => {
     if (roleOrder[a.role] !== roleOrder[b.role]) return roleOrder[a.role] - roleOrder[b.role];
-    if (a.role === 'DIRECT_LOCK' && LOCK_ORDER[a.beforeLock] !== LOCK_ORDER[b.beforeLock]) {
-      return LOCK_ORDER[b.beforeLock] - LOCK_ORDER[a.beforeLock];
+    if (a.role === 'DIRECT_LOCK' && LOCK_RANK[a.beforeLock] !== LOCK_RANK[b.beforeLock]) {
+      return LOCK_RANK[b.beforeLock] - LOCK_RANK[a.beforeLock];
     }
     if (a.hopDistance !== b.hopDistance) return a.hopDistance - b.hopDistance;
     return a.table.localeCompare(b.table);

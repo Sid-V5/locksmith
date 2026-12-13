@@ -12,6 +12,13 @@ import {
 
 const ISSUE_STATE_PROPERTY_KEY = 'locksmith-a2a-state';
 const MAX_PROPERTY_BYTES = 30_000;
+const MAX_SQL_FILE_BYTES = 256 * 1024;
+
+interface CreatedSubtaskRef {
+  phaseNumber?: number;
+  key: string;
+  summary: string;
+}
 
 interface PanelStoredState {
   version: 1;
@@ -20,19 +27,25 @@ interface PanelStoredState {
   tenantId: string;
   issueKey: string;
   projectKey: string;
+  pgVersion?: PgVersion;
   stage: 'awaiting_sql' | 'awaiting_decision' | 'completed' | 'canceled';
   decision?: 'A' | 'B' | 'C' | 'UNKNOWN';
   sourceName: string;
   migrationSql: string;
   schemaSql?: string;
   report?: AuditReport;
-  createdSubtasks: { key: string; summary: string }[];
+  createdSubtasks: CreatedSubtaskRef[];
   waiverActor?: string;
   updatedAt: string;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}
+
+function normalizePgVersion(raw: unknown): PgVersion {
+  const n = Number(raw ?? 16);
+  return n === 14 || n === 15 || n === 16 || n === 17 ? n : 16;
 }
 
 function makeAdfDoc(heading: string, paragraphs: string[], sqlBlock?: string): Record<string, unknown> {
@@ -70,17 +83,42 @@ function trimStateForProperty(state: PanelStoredState): PanelStoredState {
   if (Buffer.byteLength(JSON.stringify(clone), 'utf8') <= MAX_PROPERTY_BYTES) {
     return clone;
   }
-  if (clone.schemaSql && clone.schemaSql.length > 4000) {
-    clone.schemaSql = clone.schemaSql.slice(0, 4000);
+  // Omit report first since it is 100% deterministically recomputed from migrationSql + schemaSql
+  delete clone.report;
+  if (Buffer.byteLength(JSON.stringify(clone), 'utf8') <= MAX_PROPERTY_BYTES) {
+    return clone;
   }
-  if (clone.migrationSql.length > 6000) {
-    clone.migrationSql = clone.migrationSql.slice(0, 6000);
+  if (clone.schemaSql && clone.schemaSql.length > 6000) {
+    clone.schemaSql = clone.schemaSql.slice(0, 6000);
+  }
+  if (clone.migrationSql.length > 10000) {
+    clone.migrationSql = clone.migrationSql.slice(0, 10000);
   }
   return clone;
 }
 
-async function saveIssueProperty(issueKey: string, state: PanelStoredState): Promise<void> {
-  await api.asUser().requestJira(
+function rehydrateStoredReport(state: PanelStoredState): PanelStoredState {
+  if (typeof state.migrationSql === 'string' && state.migrationSql.trim().length > 0) {
+    const pgVersion = normalizePgVersion(state.pgVersion ?? state.report?.pgVersion);
+    return {
+      ...state,
+      pgVersion,
+      report: analyzeMigration(state.migrationSql, {
+        pgVersion,
+        schemaSql: typeof state.schemaSql === 'string' ? state.schemaSql : undefined,
+        sourceName: state.sourceName || 'migration.sql',
+      }),
+      createdSubtasks: Array.isArray(state.createdSubtasks) ? state.createdSubtasks : [],
+    };
+  }
+  return {
+    ...state,
+    createdSubtasks: Array.isArray(state.createdSubtasks) ? state.createdSubtasks : [],
+  };
+}
+
+async function saveIssueProperty(issueKey: string, state: PanelStoredState): Promise<boolean> {
+  const res = await api.asUser().requestJira(
     route`/rest/api/3/issue/${issueKey}/properties/${ISSUE_STATE_PROPERTY_KEY}`,
     {
       method: 'PUT',
@@ -88,6 +126,7 @@ async function saveIssueProperty(issueKey: string, state: PanelStoredState): Pro
       body: JSON.stringify(trimStateForProperty(state)),
     },
   );
+  return Boolean(res?.ok);
 }
 
 async function loadIssueProperty(issueKey: string): Promise<PanelStoredState | null> {
@@ -99,7 +138,7 @@ async function loadIssueProperty(issueKey: string): Promise<PanelStoredState | n
   const data = asRecord(await res.json());
   const val = asRecord(data.value);
   if (typeof val.issueKey !== 'string' && typeof val.taskId !== 'string') return null;
-  return val as unknown as PanelStoredState;
+  return rehydrateStoredReport(val as unknown as PanelStoredState);
 }
 
 async function readIssueSqlAttachments(issueKey: string): Promise<{
@@ -109,6 +148,7 @@ async function readIssueSqlAttachments(issueKey: string): Promise<{
   schemaSql?: string;
   sourceName: string;
   attachmentNames: string[];
+  skippedAttachments: string[];
 }> {
   const res = await api.asUser().requestJira(
     route`/rest/api/3/issue/${issueKey}?fields=summary,description,attachment,comment,project`,
@@ -121,6 +161,7 @@ async function readIssueSqlAttachments(issueKey: string): Promise<{
       migrationSql: '',
       sourceName: `${issueKey}.sql`,
       attachmentNames: [],
+      skippedAttachments: [],
     };
   }
 
@@ -141,15 +182,26 @@ async function readIssueSqlAttachments(issueKey: string): Promise<{
     .join('\n\n');
 
   const attachments = Array.isArray(fields.attachment) ? fields.attachment : [];
-  const sqlAtts = attachments
+  const allSqlAtts = attachments
     .map(asRecord)
     .filter(
       (att) =>
         typeof att.filename === 'string' &&
-        att.filename.toLowerCase().endsWith('.sql') &&
-        (typeof att.size !== 'number' || att.size <= 256 * 1024),
-    )
-    .slice(0, 5);
+        att.filename.toLowerCase().endsWith('.sql'),
+    );
+
+  const sqlAtts: Record<string, unknown>[] = [];
+  const skippedAttachments: string[] = [];
+  for (const att of allSqlAtts) {
+    const filename = String(att.filename);
+    if (typeof att.size === 'number' && att.size > MAX_SQL_FILE_BYTES) {
+      skippedAttachments.push(`${filename} (>256KB limit)`);
+    } else if (sqlAtts.length >= 5) {
+      skippedAttachments.push(`${filename} (exceeds 5-file limit)`);
+    } else {
+      sqlAtts.push(att);
+    }
+  }
 
   let attMigration = '';
   let attSchema = '';
@@ -166,6 +218,10 @@ async function readIssueSqlAttachments(issueKey: string): Promise<{
     );
     if (contentRes.ok) {
       const sqlBody = await contentRes.text();
+      if (Buffer.byteLength(sqlBody, 'utf8') > MAX_SQL_FILE_BYTES) {
+        skippedAttachments.push(`${filename} (>256KB limit)`);
+        continue;
+      }
       attachmentNames.push(filename);
       if (/schema/i.test(filename) && !attSchema) {
         attSchema = sqlBody;
@@ -187,7 +243,21 @@ async function readIssueSqlAttachments(issueKey: string): Promise<{
     schemaSql: (attSchema || fromBody.schemaSql || '').trim() || undefined,
     sourceName: attName || (fromBody.migrationSql ? `${issueKey}-description.sql` : 'migration.sql'),
     attachmentNames,
+    skippedAttachments,
   };
+}
+
+function findExistingPhaseSubtask(
+  existing: CreatedSubtaskRef[],
+  phaseNumber: number,
+  expectedSummary: string,
+): CreatedSubtaskRef | undefined {
+  return existing.find(
+    (s) =>
+      s.phaseNumber === phaseNumber ||
+      s.summary === expectedSummary ||
+      s.summary.includes(`Phase ${phaseNumber}/3`),
+  );
 }
 
 /**
@@ -201,11 +271,7 @@ export async function auditMigrationAction(payload: {
 }) {
   const migrationSql = typeof payload?.migrationSql === 'string' ? payload.migrationSql.trim() : '';
   const schemaSql = typeof payload?.schemaSql === 'string' ? payload.schemaSql.trim() : undefined;
-  const rawVersion = Number(payload?.pgVersion ?? 16);
-  const pgVersion: PgVersion =
-    rawVersion === 14 || rawVersion === 15 || rawVersion === 16 || rawVersion === 17
-      ? rawVersion
-      : 16;
+  const pgVersion = normalizePgVersion(payload?.pgVersion);
 
   if (!migrationSql) {
     return {
@@ -227,6 +293,7 @@ export async function auditMigrationAction(payload: {
     pgVersion: report.pgVersion,
     highestLock: report.highestLock,
     failClosed: report.failClosed,
+    planApplicable: report.plan.applicable,
     requiresHumanGate: report.requiresHumanGate,
     metrics: report.metrics,
     directlyLockedTables: report.cascadeGraph.directlyLockedTables,
@@ -297,6 +364,7 @@ resolver.define('getPanelContext', async ({ context }: ForgeResolverRequest) => 
           schemaSql: issueSql.schemaSql ?? '',
           sourceName: issueSql.sourceName,
           attachmentNames: issueSql.attachmentNames,
+          skippedAttachments: issueSql.skippedAttachments,
         }
       : null,
     samples: BUILTIN_SAMPLES,
@@ -308,12 +376,11 @@ resolver.define('runAudit', async ({ payload, context }: ForgeResolverRequest) =
   const projectKey = String(context.extension?.project?.key ?? (issueKey.split('-')[0] || 'PROJ'));
   const migrationSql = typeof payload?.migrationSql === 'string' ? payload.migrationSql : '';
   const schemaSql = typeof payload?.schemaSql === 'string' ? payload.schemaSql : undefined;
-  const sourceName = typeof payload?.sourceName === 'string' && payload.sourceName.trim()
-    ? payload.sourceName.trim()
-    : 'migration.sql';
-  const rawVer = Number(payload?.pgVersion ?? 16);
-  const pgVersion: PgVersion =
-    rawVer === 14 || rawVer === 15 || rawVer === 16 || rawVer === 17 ? rawVer : 16;
+  const sourceName =
+    typeof payload?.sourceName === 'string' && payload.sourceName.trim()
+      ? payload.sourceName.trim()
+      : 'migration.sql';
+  const pgVersion = normalizePgVersion(payload?.pgVersion);
 
   if (!migrationSql.trim()) {
     return { ok: false, error: 'Migration SQL is empty.' };
@@ -322,6 +389,7 @@ resolver.define('runAudit', async ({ payload, context }: ForgeResolverRequest) =
   const report = analyzeMigration(migrationSql, { pgVersion, schemaSql, sourceName });
 
   const existing = issueKey ? await loadIssueProperty(issueKey).catch(() => null) : null;
+  const sameMigration = existing?.migrationSql?.trim() === migrationSql.trim();
   const stored: PanelStoredState = {
     version: 1,
     taskId: existing?.taskId || `panel-${Date.now()}`,
@@ -329,17 +397,18 @@ resolver.define('runAudit', async ({ payload, context }: ForgeResolverRequest) =
     tenantId: String(context.cloudId ?? 'local'),
     issueKey,
     projectKey,
+    pgVersion,
     stage: report.requiresHumanGate ? 'awaiting_decision' : 'completed',
     sourceName,
     migrationSql,
     schemaSql,
     report,
-    createdSubtasks: existing?.createdSubtasks ?? [],
+    createdSubtasks: sameMigration ? (existing?.createdSubtasks ?? []) : [],
     updatedAt: new Date().toISOString(),
   };
 
   if (issueKey) {
-    await saveIssueProperty(issueKey, stored).catch(() => {});
+    await saveIssueProperty(issueKey, stored).catch(() => false);
   }
 
   return { ok: true, report, savedState: stored };
@@ -351,31 +420,40 @@ resolver.define('createExpandContractSubtasks', async ({ payload, context }: For
   const migrationSql = typeof payload?.migrationSql === 'string' ? payload.migrationSql : '';
   const schemaSql = typeof payload?.schemaSql === 'string' ? payload.schemaSql : undefined;
   const sourceName = typeof payload?.sourceName === 'string' ? payload.sourceName : 'migration.sql';
-  const rawVer = Number(payload?.pgVersion ?? 16);
-  const pgVersion: PgVersion =
-    rawVer === 14 || rawVer === 15 || rawVer === 16 || rawVer === 17 ? rawVer : 16;
+  const pgVersion = normalizePgVersion(payload?.pgVersion);
 
   if (!issueKey) {
     return { ok: false, error: 'Missing Jira issue context.' };
   }
 
-  // Idempotency guard: avoid creating duplicate sub-tasks if already created for this exact SQL
-  const existingBefore = await loadIssueProperty(issueKey).catch(() => null);
-  if (
-    existingBefore &&
-    existingBefore.createdSubtasks &&
-    existingBefore.createdSubtasks.length >= 3 &&
-    existingBefore.migrationSql.trim() === migrationSql.trim()
-  ) {
+  const report = analyzeMigration(migrationSql, { pgVersion, schemaSql, sourceName });
+
+  // Hard server-side gate: never publish Option A subtasks for inapplicable or fail-closed plans
+  if (!report.plan.applicable || report.failClosed) {
     return {
-      ok: true,
-      alreadyExisted: true,
-      createdSubtasks: existingBefore.createdSubtasks,
-      savedState: existingBefore,
+      ok: false,
+      error:
+        'Automated 3-phase Expand-Contract sub-task creation is disabled because this migration requires manual DBA review (fail-closed). Use Option B or Option C.',
     };
   }
 
-  const report = analyzeMigration(migrationSql, { pgVersion, schemaSql, sourceName });
+  // Per-phase idempotency guard: reuse already created phases for the same SQL
+  const existingBefore = await loadIssueProperty(issueKey).catch(() => null);
+  const existingForSameSql: CreatedSubtaskRef[] =
+    existingBefore &&
+    existingBefore.migrationSql.trim() === migrationSql.trim() &&
+    Array.isArray(existingBefore.createdSubtasks)
+      ? existingBefore.createdSubtasks
+      : [];
+
+  if (existingForSameSql.length >= report.plan.phases.length) {
+    return {
+      ok: true,
+      alreadyExisted: true,
+      createdSubtasks: existingForSameSql,
+      savedState: existingBefore,
+    };
+  }
 
   // Discover sub-task issue type dynamically
   let subtaskTypeId: string | undefined;
@@ -412,9 +490,14 @@ resolver.define('createExpandContractSubtasks', async ({ payload, context }: For
     }
   }
 
-  const createdSubtasks: { key: string; summary: string }[] = [];
+  const createdSubtasks: CreatedSubtaskRef[] = [...existingForSameSql];
+  const failedPhases: number[] = [];
 
   for (const phase of report.plan.phases) {
+    if (findExistingPhaseSubtask(createdSubtasks, phase.phaseNumber, phase.subtaskSummary)) {
+      continue;
+    }
+
     const fields: Record<string, unknown> = {
       project: { key: projectKey },
       summary: phase.subtaskSummary,
@@ -449,9 +532,15 @@ resolver.define('createExpandContractSubtasks', async ({ payload, context }: For
     if (res.ok) {
       const created = asRecord(await res.json());
       if (typeof created.key === 'string') {
-        createdSubtasks.push({ key: created.key, summary: phase.subtaskSummary });
+        createdSubtasks.push({
+          phaseNumber: phase.phaseNumber,
+          key: created.key,
+          summary: phase.subtaskSummary,
+        });
+        continue;
       }
     }
+    failedPhases.push(phase.phaseNumber);
   }
 
   const existing = await loadIssueProperty(issueKey).catch(() => null);
@@ -462,8 +551,9 @@ resolver.define('createExpandContractSubtasks', async ({ payload, context }: For
     tenantId: String(context.cloudId ?? 'local'),
     issueKey,
     projectKey,
-    stage: 'completed',
-    decision: 'A',
+    pgVersion,
+    stage: failedPhases.length === 0 ? 'completed' : 'awaiting_decision',
+    decision: failedPhases.length === 0 ? 'A' : undefined,
     sourceName,
     migrationSql,
     schemaSql,
@@ -471,7 +561,18 @@ resolver.define('createExpandContractSubtasks', async ({ payload, context }: For
     createdSubtasks,
     updatedAt: new Date().toISOString(),
   };
-  await saveIssueProperty(issueKey, stored).catch(() => {});
+  await saveIssueProperty(issueKey, stored).catch(() => false);
+
+  if (failedPhases.length > 0) {
+    return {
+      ok: false,
+      partial: createdSubtasks.length > 0,
+      createdSubtasks,
+      failedPhases,
+      savedState: stored,
+      error: `Created ${createdSubtasks.length}/${report.plan.phases.length} sub-tasks; phase(s) ${failedPhases.join(', ')} failed. Click Option A again to retry only the missing phase(s).`,
+    };
+  }
 
   return { ok: true, createdSubtasks, savedState: stored };
 });
@@ -483,62 +584,50 @@ resolver.define('applyDecisionAction', async ({ payload, context }: ForgeResolve
   const migrationSql = typeof payload?.migrationSql === 'string' ? payload.migrationSql : '';
   const schemaSql = typeof payload?.schemaSql === 'string' ? payload.schemaSql : undefined;
   const sourceName = typeof payload?.sourceName === 'string' ? payload.sourceName : 'migration.sql';
-  const rawVer = Number(payload?.pgVersion ?? 16);
-  const pgVersion: PgVersion =
-    rawVer === 14 || rawVer === 15 || rawVer === 16 || rawVer === 17 ? rawVer : 16;
+  const pgVersion = normalizePgVersion(payload?.pgVersion);
 
   if (!issueKey) {
     return { ok: false, error: 'Missing Jira issue context.' };
   }
 
-  // Idempotency guard: avoid creating duplicate sub-tasks if already created for this exact SQL
-  const existingBefore = await loadIssueProperty(issueKey).catch(() => null);
-  if (
-    existingBefore &&
-    existingBefore.createdSubtasks &&
-    existingBefore.createdSubtasks.length >= 3 &&
-    existingBefore.migrationSql.trim() === migrationSql.trim()
-  ) {
-    return {
-      ok: true,
-      alreadyExisted: true,
-      createdSubtasks: existingBefore.createdSubtasks,
-      savedState: existingBefore,
-    };
-  }
-
   const report = analyzeMigration(migrationSql, { pgVersion, schemaSql, sourceName });
   const actor = String(context.accountId ?? 'jira-user');
 
-  if (decision === 'B') {
-    await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({
-        body: makeAdfDoc(
-          'LockSmith Option B: Maintenance Timeout Guardrails Applied',
-          [
-            `Applied lock_timeout (2s) and statement_timeout (30s) wrapper for ${sourceName}.`,
-            `Recorded by ${actor} at ${new Date().toISOString()}.`,
-          ],
-          report.plan.guardedWrapperSql,
-        ),
-      }),
-    });
-  } else {
-    await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({
-        body: makeAdfDoc(
-          'LockSmith Option C: Accountable DBA Maintenance-Window Waiver Logged',
-          [
-            `Recorded by ${actor} at ${new Date().toISOString()}.`,
-            ...report.plan.waiverTemplate.split('\n'),
-          ],
-        ),
-      }),
-    });
+  const commentRes =
+    decision === 'B'
+      ? await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            body: makeAdfDoc(
+              'LockSmith Option B: Maintenance Timeout Guardrails Applied',
+              [
+                `Applied lock_timeout (2s) and statement_timeout (30s) wrapper for ${sourceName}.`,
+                `Recorded by ${actor} at ${new Date().toISOString()}.`,
+              ],
+              report.plan.guardedWrapperSql,
+            ),
+          }),
+        })
+      : await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            body: makeAdfDoc(
+              'LockSmith Option C: Accountable DBA Maintenance-Window Waiver',
+              [
+                `Initiated by ${actor} at ${new Date().toISOString()}. Complete maintenance window, DBA approver, and rollback fields before execution.`,
+                ...report.plan.waiverTemplate.split('\n'),
+              ],
+            ),
+          }),
+        });
+
+  if (!commentRes.ok) {
+    return {
+      ok: false,
+      error: `Jira rejected the Option ${decision} comment write (HTTP ${commentRes.status}). Check project comment permissions and try again.`,
+    };
   }
 
   const existing = await loadIssueProperty(issueKey).catch(() => null);
@@ -549,6 +638,7 @@ resolver.define('applyDecisionAction', async ({ payload, context }: ForgeResolve
     tenantId: String(context.cloudId ?? 'local'),
     issueKey,
     projectKey,
+    pgVersion,
     stage: 'completed',
     decision,
     sourceName,
@@ -559,7 +649,7 @@ resolver.define('applyDecisionAction', async ({ payload, context }: ForgeResolve
     waiverActor: decision === 'C' ? actor : undefined,
     updatedAt: new Date().toISOString(),
   };
-  await saveIssueProperty(issueKey, stored).catch(() => {});
+  await saveIssueProperty(issueKey, stored).catch(() => false);
 
   return { ok: true, decision, savedState: stored };
 });
