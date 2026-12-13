@@ -1,0 +1,123 @@
+app:
+  id: ari:cloud:ecosystem::app/a400adf7-1bad-4c52-9f78-6c2cb35abfb0
+  runtime:
+    name: nodejs24.x
+  rovo:
+    tag: locksmth
+    description: Audits PostgreSQL migration DDL locks and synthesizes zero-downtime
+      Expand-Contract SQL.
+    keywords:
+      - postgres
+      - ddl
+      - locks
+      - sql
+      - migrations
+
+modules:
+  rovo:agentConnector:
+    - key: locksmith-agent
+      name: LockSmith
+      icon: resource:agent-resources;icons/locksmith-avatar.svg
+      description: PostgreSQL migration lock-cascade auditor and zero-downtime
+        Expand-Contract rewriter.
+      conversationStarters:
+        - Audit the PostgreSQL migration attached to this work item
+        - Synthesize 3-phase zero-downtime Expand-Contract SQL for this ticket
+        - Check foreign-key lock cascade blast radius for this schema change
+      productContexts:
+        - jira
+      protocols:
+        agent2Agent:
+          version: '1.0'
+          jsonRpcTransport:
+            endpoint: locksmith-a2a
+            streaming: true
+
+  rovo:skill:
+    - key: pg-lock-audit
+      source:
+        dir: skills/pg-lock-audit
+      dependencies:
+        tools:
+          - audit-migration-sql
+
+  action:
+    - key: audit-migration-sql
+      name: Audit PostgreSQL migration SQL
+      function: audit-migration-fn
+      actionVerb: GET
+      description: Deterministically audits PostgreSQL 14-17 DDL for MVCC locks, table
+        rewrites, FK lock cascades, rolling-deploy breaks, and 3-phase
+        Expand-Contract SQL.
+      inputs:
+        migrationSql:
+          title: Migration SQL
+          type: string
+          required: true
+          description: PostgreSQL DDL migration script to audit.
+        schemaSql:
+          title: Schema SQL
+          type: string
+          required: false
+          description: Optional CREATE TABLE schema definitions for column type and
+            foreign-key cascade analysis.
+        pgVersion:
+          title: PostgreSQL Version
+          type: integer
+          required: false
+          description: Target PostgreSQL major version (14, 15, 16, or 17). Defaults to 16.
+
+  jira:issuePanel:
+    - key: locksmith-panel
+      title: LockSmith DDL Audit
+      icon: resource:agent-resources;icons/locksmith-avatar.svg
+      resource: panel-ui
+      resolver:
+        function: panel-resolver-fn
+
+  jira:entityProperty:
+    - key: locksmith-task-index
+      entityType: issue
+      propertyKey: locksmith-a2a-state
+      values:
+        - path: taskId
+          type: string
+          searchAlias: locksmithTaskId
+
+  endpoint:
+    - key: locksmith-a2a
+      remote: locksmith-backend
+      route:
+        path: /a2a/json-rpc
+      auth:
+        appUserToken:
+          enabled: true
+        appSystemToken:
+          enabled: true
+
+  function:
+    - key: audit-migration-fn
+      handler: index.auditMigrationAction
+    - key: panel-resolver-fn
+      handler: index.panelResolver
+
+remotes:
+  - key: locksmith-backend
+    baseUrl: https://locksmith-a2a.vercel.app
+    operations:
+      - fetch
+      - compute
+      - other
+
+resources:
+  - key: agent-resources
+    path: resources
+  - key: panel-ui
+    path: static/panel/dist
+
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - read:app-user-token
+    - read:app-system-token

@@ -1,0 +1,23 @@
+{
+  "name": "@locksmith/remote",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "description": "LockSmith A2A 1.0 JSON-RPC 2.0 + SSE remote agent server for Jira rovo:agentConnector",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/bundle-vercel.mjs",
+    "dev": "tsx watch src/local-server.ts",
+    "start": "node dist/local-server.js"
+  },
+  "dependencies": {
+    "@a2a-js/sdk": "^1.3.0",
+    "@locksmith/core": "file:../../packages/core",
+    "express": "^5.1.0",
+    "jose": "^6.0.10"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.1",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0"
+  }
+}

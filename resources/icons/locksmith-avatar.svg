@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="LockSmith">
+  <defs>
+    <linearGradient id="ls-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0C66E4"/>
+      <stop offset="100%" stop-color="#0747A6"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="26" fill="url(#ls-bg)"/>
+  <ellipse cx="52" cy="40" rx="26" ry="9" fill="none" stroke="#FFFFFF" stroke-width="5.5"/>
+  <path d="M26 40v42c0 5 11.6 9 26 9 4.5 0 8.8-.4 12.5-1.1" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M78 40v17" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M26 60c0 5 11.6 9 26 9 4.2 0 8.2-.4 11.8-1" fill="none" stroke="#B3D4FF" stroke-width="4.5" stroke-linecap="round"/>
+  <rect x="66" y="68" width="38" height="32" rx="7" fill="#FFFFFF"/>
+  <path d="M75 68v-8a10 10 0 0 1 20 0v8" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round"/>
+  <circle cx="85" cy="82" r="4.5" fill="#0747A6"/>
+  <rect x="83" y="84" width="4" height="9" rx="2" fill="#0747A6"/>
+</svg>

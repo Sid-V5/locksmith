@@ -1,0 +1,564 @@
+import crypto from 'node:crypto';
+import {
+  type Message,
+  Role,
+  TaskState,
+  type TaskStatus,
+} from '@a2a-js/sdk';
+import {
+  AgentEvent,
+  type AgentExecutor,
+  type ExecutionEventBus,
+  type RequestContext,
+} from '@a2a-js/sdk/server';
+import {
+  analyzeMigration,
+  extractSqlFromText,
+  parseHumanDecision,
+  renderAuditMarkdown,
+  renderDecisionGateMarkdown,
+  renderOptionBMarkdown,
+  renderOptionCMarkdown,
+  renderPhasePlanMarkdown,
+  SAMPLE_PRODUCTION_OUTAGE,
+  type AuditReport,
+  type PgVersion,
+} from '@locksmith/core';
+import {
+  createJiraClient,
+  type PersistedIssueState,
+} from './jira-client.js';
+import { getActiveRequestScope } from './request-context.js';
+import type { LockSmithTaskStore } from './task-store.js';
+
+export interface ParsedJiraInvocation {
+  text: string;
+  issueKey?: string;
+  projectKey?: string;
+  invocationType?: string;
+  commentBody?: string;
+  pgVersion: PgVersion;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function detectPgVersion(text: string): PgVersion {
+  const match = /\b(?:pg|postgres(?:ql)?)\s*(14|15|16|17)\b/i.exec(text);
+  if (match) return Number(match[1]) as PgVersion;
+  return 16;
+}
+
+export function extractJiraInvocation(parts: unknown[]): ParsedJiraInvocation {
+  const texts: string[] = [];
+  let dataPart: unknown;
+
+  for (const rawPart of parts) {
+    const part = asRecord(rawPart);
+    const content = asRecord(part.content);
+    const textVal = part.text ?? (content.$case === 'text' ? content.value : undefined);
+    if (typeof textVal === 'string' && textVal.trim().length > 0) {
+      texts.push(textVal);
+    }
+    const dataVal = part.data ?? (content.$case === 'data' ? content.value : undefined);
+    if (dataVal !== undefined && dataPart === undefined) {
+      dataPart = dataVal;
+    }
+  }
+
+  const joinedText = texts.join('\n').trim();
+  const dataObj = asRecord(dataPart);
+  const ctx = asRecord(dataObj.invocationContext ?? dataObj);
+  const workItem = asRecord(ctx.workItem ?? ctx.issue);
+  const fields = asRecord(workItem.fields);
+  const comment = asRecord(ctx.comment);
+
+  const issueKey =
+    asString(workItem.key) ??
+    asString(workItem.id) ??
+    asString(ctx.issueKey) ??
+    (/\b([A-Z][A-Z0-9_]+-\d+)\b/.exec(joinedText)?.[1] ?? undefined);
+
+  const project = asRecord(fields.project);
+  const projectKey =
+    asString(project.key) ??
+    (issueKey && issueKey.includes('-') ? issueKey.split('-')[0] : undefined);
+
+  const invocationType =
+    asString(ctx.invocationType) ?? asString(ctx.entrySurface);
+  const commentBody = asString(comment.body);
+
+  const fullText = [joinedText, commentBody ?? ''].filter(Boolean).join('\n');
+
+  return {
+    text: joinedText,
+    issueKey,
+    projectKey,
+    invocationType,
+    commentBody,
+    pgVersion: detectPgVersion(fullText),
+  };
+}
+
+function createMarkdownMessage(
+  taskId: string,
+  contextId: string,
+  markdown: string,
+): Message {
+  return {
+    role: Role.ROLE_AGENT,
+    parts: [
+      {
+        content: { $case: 'text', value: markdown },
+        filename: '',
+        mediaType: 'text/markdown',
+        metadata: {},
+      },
+    ],
+    messageId: crypto.randomUUID(),
+    taskId,
+    contextId,
+    metadata: {},
+    extensions: [],
+    referenceTaskIds: [],
+  };
+}
+
+function makeStatus(
+  state: TaskState,
+  taskId: string,
+  contextId: string,
+  markdown: string,
+): TaskStatus {
+  return {
+    state,
+    message: createMarkdownMessage(taskId, contextId, markdown),
+    timestamp: new Date().toISOString(),
+  };
+}
+
+export interface LockSmithExecutorOptions {
+  taskStore: LockSmithTaskStore;
+  fetchImpl?: typeof fetch;
+}
+
+export class LockSmithExecutor implements AgentExecutor {
+  private readonly taskStore: LockSmithTaskStore;
+  private readonly fetchImpl: typeof fetch;
+  private readonly canceledTasks = new Set<string>();
+
+  constructor(options: LockSmithExecutorOptions) {
+    this.taskStore = options.taskStore;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  async execute(
+    requestContext: RequestContext,
+    eventBus: ExecutionEventBus,
+  ): Promise<void> {
+    const { taskId, contextId, task, userMessage } = requestContext;
+    const scope = getActiveRequestScope();
+    const tenantId = requestContext.context.tenant || scope?.forge.installationId || 'default';
+    const invocation = extractJiraInvocation(userMessage.parts);
+    const jira = scope?.forge ? createJiraClient(scope.forge, this.fetchImpl) : null;
+
+    if (scope && invocation.issueKey) {
+      scope.issueKeyHint = invocation.issueKey;
+    }
+
+    // Helper: publish first event as Task (required by @a2a-js/sdk ordering rules),
+    // and all subsequent updates as statusUpdate.
+    let publishedInitialTask = false;
+    const emitStatus = (state: TaskState, markdown: string) => {
+      const status = makeStatus(state, taskId, contextId, markdown);
+      if (!publishedInitialTask) {
+        publishedInitialTask = true;
+        eventBus.publish(
+          AgentEvent.task(
+            task
+              ? { ...task, status }
+              : {
+                  id: taskId,
+                  contextId,
+                  artifacts: [],
+                  history: [userMessage],
+                  metadata: invocation.issueKey ? { issueKey: invocation.issueKey } : {},
+                  status,
+                },
+          ),
+        );
+        // SDK closes SSE stream only on a statusUpdate for terminal or input-required states.
+        if (
+          state === TaskState.TASK_STATE_INPUT_REQUIRED ||
+          state === TaskState.TASK_STATE_COMPLETED ||
+          state === TaskState.TASK_STATE_FAILED ||
+          state === TaskState.TASK_STATE_CANCELED
+        ) {
+          eventBus.publish(
+            AgentEvent.statusUpdate({
+              taskId,
+              contextId,
+              status,
+              metadata: {},
+            }),
+          );
+        }
+      } else {
+        eventBus.publish(
+          AgentEvent.statusUpdate({
+            taskId,
+            contextId,
+            status,
+            metadata: {},
+          }),
+        );
+      }
+    };
+
+    // Load any existing paused session (from warm memory or Jira Issue Property on cold start)
+    let priorState: PersistedIssueState | undefined = this.taskStore.getCachedIssueState(
+      tenantId,
+      taskId,
+    );
+    if (!priorState && jira && invocation.issueKey) {
+      const loaded = await jira.loadIssueState(invocation.issueKey);
+      if (loaded && loaded.taskId === taskId && loaded.tenantId === tenantId) {
+        priorState = loaded;
+        this.taskStore.rememberIssueState(tenantId, taskId, loaded);
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // CASE 1: Resuming from A2A input-required decision gate (Option A / B / C)
+    // -------------------------------------------------------------------------
+    if (priorState && priorState.stage === 'awaiting_decision' && priorState.report) {
+      const replyText = invocation.commentBody || invocation.text;
+      const decision = parseHumanDecision(replyText);
+
+      if (decision === 'UNKNOWN') {
+        emitStatus(
+          TaskState.TASK_STATE_INPUT_REQUIRED,
+          [
+            `I could not match \`${replyText.slice(0, 80)}\` to an approval option.`,
+            '',
+            'Please reply with **A**, **B**, or **C**:',
+            '- **A** - Synthesize 3-phase Expand-Contract SQL and create 3 sequenced Jira sub-tasks.',
+            '- **B** - Apply `SET lock_timeout = \'2s\'; SET statement_timeout = \'30s\';` maintenance guardrails.',
+            '- **C** - Log an accountable DBA maintenance-window waiver.',
+          ].join('\n'),
+        );
+        eventBus.finished();
+        return;
+      }
+
+      emitStatus(
+        TaskState.TASK_STATE_WORKING,
+        [
+          '<details>',
+          `<summary>Decision received: Option ${decision} - executing remediation workflow...</summary>`,
+          '',
+          `Executing Option **${decision}** for \`${priorState.issueKey || 'current ticket'}\` (tenant \`${tenantId}\`).`,
+          '</details>',
+        ].join('\n'),
+      );
+
+      const report = priorState.report;
+      const issueKey = priorState.issueKey || invocation.issueKey || '';
+      const projectKey =
+        priorState.projectKey ||
+        invocation.projectKey ||
+        (issueKey.includes('-') ? issueKey.split('-')[0] : 'PROJ');
+
+      if (this.canceledTasks.has(taskId)) {
+        emitStatus(TaskState.TASK_STATE_CANCELED, 'Task canceled by user.');
+        eventBus.finished();
+        return;
+      }
+
+      if (decision === 'A') {
+        const createdSubtasks =
+          jira && issueKey
+            ? await jira.createExpandContractSubtasks(issueKey, projectKey, report)
+            : [];
+
+        const updatedState: PersistedIssueState = {
+          ...priorState,
+          stage: 'completed',
+          decision: 'A',
+          createdSubtasks,
+          updatedAt: new Date().toISOString(),
+        };
+        this.taskStore.rememberIssueState(tenantId, taskId, updatedState);
+        if (jira && issueKey) {
+          await jira.saveIssueState(issueKey, updatedState);
+        }
+
+        emitStatus(
+          TaskState.TASK_STATE_COMPLETED,
+          renderPhasePlanMarkdown(report, createdSubtasks),
+        );
+        eventBus.finished();
+        return;
+      }
+
+      if (decision === 'B') {
+        const updatedState: PersistedIssueState = {
+          ...priorState,
+          stage: 'completed',
+          decision: 'B',
+          updatedAt: new Date().toISOString(),
+        };
+        this.taskStore.rememberIssueState(tenantId, taskId, updatedState);
+        if (jira && issueKey) {
+          await jira.saveIssueState(issueKey, updatedState);
+          await jira.postIssueAuditComment(
+            issueKey,
+            'LockSmith Option B: Maintenance Timeout Guardrails Applied',
+            `Applied lock_timeout (2s) and statement_timeout (30s) wrapper for ${priorState.sourceName}.`,
+            report.plan.guardedWrapperSql,
+          );
+        }
+
+        emitStatus(TaskState.TASK_STATE_COMPLETED, renderOptionBMarkdown(report));
+        eventBus.finished();
+        return;
+      }
+
+      // Option C: DBA Maintenance-Window Waiver
+      const actor = scope?.forge.principal || 'jira-engineer';
+      const updatedState: PersistedIssueState = {
+        ...priorState,
+        stage: 'completed',
+        decision: 'C',
+        waiverActor: actor,
+        updatedAt: new Date().toISOString(),
+      };
+      this.taskStore.rememberIssueState(tenantId, taskId, updatedState);
+      if (jira && issueKey) {
+        await jira.saveIssueState(issueKey, updatedState);
+        await jira.postIssueAuditComment(
+          issueKey,
+          'LockSmith Option C: Accountable DBA Maintenance-Window Waiver Logged',
+          `Waiver recorded by ${actor}.\n\n${report.plan.waiverTemplate}`,
+        );
+      }
+
+      emitStatus(TaskState.TASK_STATE_COMPLETED, renderOptionCMarkdown(report, actor));
+      eventBus.finished();
+      return;
+    }
+
+    // -------------------------------------------------------------------------
+    // CASE 2: Initial audit (or resuming from awaiting_sql after user supplied SQL)
+    // -------------------------------------------------------------------------
+    let issueKey = invocation.issueKey ?? priorState?.issueKey ?? '';
+    let projectKey =
+      invocation.projectKey ??
+      priorState?.projectKey ??
+      (issueKey.includes('-') ? issueKey.split('-')[0] : '');
+
+    emitStatus(
+      TaskState.TASK_STATE_WORKING,
+      [
+        '<details>',
+        `<summary>Inspecting ${issueKey || 'request'} and extracting PostgreSQL ${invocation.pgVersion} DDL...</summary>`,
+        '',
+        `- Invocation type: \`${invocation.invocationType ?? 'DIRECT'}\``,
+        `- Target PostgreSQL version: \`${invocation.pgVersion}\``,
+        `- Tenant isolation: \`${tenantId}\``,
+        '</details>',
+      ].join('\n'),
+    );
+
+    if (this.canceledTasks.has(taskId)) {
+      emitStatus(TaskState.TASK_STATE_CANCELED, 'Task canceled by user.');
+      eventBus.finished();
+      return;
+    }
+
+    let migrationSql = '';
+    let schemaSql: string | undefined;
+    let sourceName = 'migration.sql';
+    let attachmentsRead: string[] = [];
+    let githubUrlsFetched: string[] = [];
+
+    const replyLower = (invocation.commentBody || invocation.text).toLowerCase();
+    const wantsSample =
+      /\b(load\s+sample|run\s+sample|sample\s+outage|sample\s+migration|demo\s+migration)\b/.test(
+        replyLower,
+      ) || replyLower.trim() === 'sample';
+
+    if (wantsSample) {
+      migrationSql = SAMPLE_PRODUCTION_OUTAGE.migrationSql;
+      schemaSql = SAMPLE_PRODUCTION_OUTAGE.schemaSql;
+      sourceName = 'V20261213__billing_orders_upgrade.sql';
+    } else if (jira && issueKey) {
+      const ctx = await jira.fetchIssueSqlContext(
+        issueKey,
+        [invocation.text, invocation.commentBody ?? ''].filter(Boolean).join('\n'),
+      );
+      if (ctx) {
+        // Resolve numeric workItem.id (e.g. "66454") into real Jira key ("PLAT-33513") and project ("PLAT")
+        if (ctx.issueKey) issueKey = ctx.issueKey;
+        if (ctx.projectKey) projectKey = ctx.projectKey;
+        if (scope && issueKey) scope.issueKeyHint = issueKey;
+        migrationSql = ctx.migrationSql;
+        schemaSql = ctx.schemaSql;
+        sourceName = ctx.sourceName;
+        attachmentsRead = ctx.attachmentsRead;
+        githubUrlsFetched = ctx.githubUrlsFetched;
+      }
+    }
+
+    // Fallback: direct text extraction (e.g. Rovo Chat or no Jira read token)
+    if (!migrationSql) {
+      const extracted = extractSqlFromText(
+        [invocation.text, invocation.commentBody ?? ''].filter(Boolean).join('\n'),
+      );
+      migrationSql = extracted.migrationSql;
+      schemaSql = schemaSql ?? extracted.schemaSql;
+      if (extracted.sourceHint !== 'none') {
+        sourceName = 'inline-migration.sql';
+      }
+    }
+
+    if (!migrationSql) {
+      const awaitingState: PersistedIssueState = {
+        version: 1,
+        taskId,
+        contextId,
+        tenantId,
+        issueKey,
+        projectKey,
+        stage: 'awaiting_sql',
+        sourceName: 'pending.sql',
+        migrationSql: '',
+        createdSubtasks: [],
+        updatedAt: new Date().toISOString(),
+      };
+      this.taskStore.rememberIssueState(tenantId, taskId, awaitingState);
+      if (jira && issueKey) {
+        await jira.saveIssueState(issueKey, awaitingState);
+      }
+
+      emitStatus(
+        TaskState.TASK_STATE_INPUT_REQUIRED,
+        [
+          `### LockSmith Ready (${issueKey || 'Migration Audit'})`,
+          '',
+          'No PostgreSQL DDL migration was found in this ticket description, comments, or `.sql` attachments yet.',
+          '',
+          'To run the lock-cascade audit, reply with one of:',
+          '- Paste your PostgreSQL migration inside a fenced ````sql` block.',
+          '- Attach a `.sql` migration file (and optional `schema.sql`) to this ticket and reply `audit`.',
+          '- Paste a public `raw.githubusercontent.com` `.sql` URL.',
+          '- Or reply **`sample`** to audit the built-in billing production outage migration.',
+        ].join('\n'),
+      );
+      eventBus.finished();
+      return;
+    }
+
+    // Run 100% deterministic PostgreSQL 14-17 DDL Lock & Rewrite Engine
+    const report: AuditReport = analyzeMigration(migrationSql, {
+      pgVersion: invocation.pgVersion,
+      schemaSql,
+      sourceName,
+    });
+
+    emitStatus(
+      TaskState.TASK_STATE_WORKING,
+      [
+        '<details>',
+        `<summary>Analyzed ${report.statementCount} statement(s) in ${sourceName} - Verdict: ${report.verdict} (${report.safetyScore}/100)</summary>`,
+        '',
+        `- Highest MVCC Lock: \`${report.highestLock}\``,
+        `- Directly locked tables: ${report.cascadeGraph.directlyLockedTables.join(', ') || 'none'}`,
+        `- FK-cascaded tables: ${report.cascadeGraph.cascadedTables.join(', ') || 'none'}`,
+        ...(attachmentsRead.length > 0
+          ? [`- Attachments read: ${attachmentsRead.join(', ')}`]
+          : []),
+        ...(githubUrlsFetched.length > 0
+          ? [`- GitHub raw SQL fetched: ${githubUrlsFetched.join(', ')}`]
+          : []),
+        '</details>',
+      ].join('\n'),
+    );
+
+    const nextStage = report.requiresHumanGate ? 'awaiting_decision' : 'completed';
+    const nextState: PersistedIssueState = {
+      version: 1,
+      taskId,
+      contextId,
+      tenantId,
+      issueKey,
+      projectKey,
+      stage: nextStage,
+      sourceName,
+      migrationSql,
+      schemaSql,
+      report,
+      createdSubtasks: [],
+      updatedAt: new Date().toISOString(),
+    };
+    this.taskStore.rememberIssueState(tenantId, taskId, nextState);
+    if (jira && issueKey) {
+      await jira.saveIssueState(issueKey, nextState);
+    }
+
+    if (report.requiresHumanGate) {
+      emitStatus(
+        TaskState.TASK_STATE_INPUT_REQUIRED,
+        renderDecisionGateMarkdown(report, issueKey || undefined),
+      );
+    } else {
+      emitStatus(
+        TaskState.TASK_STATE_COMPLETED,
+        renderAuditMarkdown(report, issueKey || undefined),
+      );
+    }
+
+    eventBus.finished();
+  }
+
+  async cancelTask(taskId: string, eventBus: ExecutionEventBus): Promise<void> {
+    this.canceledTasks.add(taskId);
+    const scope = getActiveRequestScope();
+    const tenantId = scope?.forge.installationId || 'default';
+    const existing = this.taskStore.getCachedIssueState(tenantId, taskId);
+    const contextId = existing?.contextId ?? crypto.randomUUID();
+
+    if (existing) {
+      const updated: PersistedIssueState = {
+        ...existing,
+        stage: 'canceled',
+        updatedAt: new Date().toISOString(),
+      };
+      this.taskStore.rememberIssueState(tenantId, taskId, updated);
+      if (scope?.forge && existing.issueKey) {
+        const jira = createJiraClient(scope.forge, this.fetchImpl);
+        await jira.saveIssueState(existing.issueKey, updated).catch(() => {});
+      }
+    }
+
+    eventBus.publish(
+      AgentEvent.statusUpdate({
+        taskId,
+        contextId,
+        status: makeStatus(
+          TaskState.TASK_STATE_CANCELED,
+          taskId,
+          contextId,
+          'LockSmith audit task canceled.',
+        ),
+        metadata: {},
+      }),
+    );
+    eventBus.finished();
+  }
+}

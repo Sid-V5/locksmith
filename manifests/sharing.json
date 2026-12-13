@@ -1,0 +1,16 @@
+{
+  "appName": "LockSmith",
+  "appId": "ari:cloud:ecosystem::app/a400adf7-1bad-4c52-9f78-6c2cb35abfb0",
+  "environment": "production",
+  "distribution": "sharing",
+  "licensed": false,
+  "products": ["jira"],
+  "remoteBaseUrl": "https://locksmith-a2a.vercel.app",
+  "modules": [
+    "rovo:agentConnector",
+    "rovo:skill",
+    "action",
+    "jira:issuePanel",
+    "jira:entityProperty"
+  ]
+}

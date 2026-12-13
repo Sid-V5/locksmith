@@ -1,0 +1,725 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  analyzeMigration,
+  BUILTIN_SAMPLES,
+  SAMPLE_PRODUCTION_OUTAGE,
+  type AuditReport,
+  type PgVersion,
+} from '@locksmith/core';
+import { CascadeGraphSvg } from './CascadeGraphSvg';
+
+async function invokeForge<T>(fnKey: string, payload?: Record<string, unknown>): Promise<T> {
+  const bridge = await import('@forge/bridge');
+  return bridge.invoke<T>(fnKey, payload);
+}
+
+interface SavedIssueState {
+  taskId?: string;
+  stage?: string;
+  decision?: string;
+  sourceName?: string;
+  migrationSql?: string;
+  schemaSql?: string;
+  report?: AuditReport;
+  createdSubtasks?: { key: string; summary: string }[];
+  waiverActor?: string;
+  updatedAt?: string;
+}
+
+interface PanelContextResponse {
+  issueKey: string;
+  projectKey: string;
+  savedState: SavedIssueState | null;
+  detectedSql: {
+    migrationSql: string;
+    schemaSql: string;
+    sourceName: string;
+    attachmentNames: string[];
+  } | null;
+}
+
+function isRunningInsideForgeIframe(): boolean {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+function verdictPillClass(verdict: AuditReport['verdict']): string {
+  if (verdict === 'BLOCK') return 'ls-pill ls-pill-crimson';
+  if (verdict === 'WARN') return 'ls-pill ls-pill-amber';
+  return 'ls-pill ls-pill-green';
+}
+
+function severityPillClass(severity: string): string {
+  if (severity === 'CRITICAL') return 'ls-pill ls-pill-crimson';
+  if (severity === 'HIGH') return 'ls-pill ls-pill-amber';
+  if (severity === 'MEDIUM') return 'ls-pill ls-pill-blue';
+  return 'ls-pill ls-pill-green';
+}
+
+export const App: React.FC = () => {
+  const [issueKey, setIssueKey] = useState<string>('');
+  const [pgVersion, setPgVersion] = useState<PgVersion>(16);
+  const [sourceName, setSourceName] = useState<string>('V20261213__billing_orders_upgrade.sql');
+  const [migrationSql, setMigrationSql] = useState<string>(SAMPLE_PRODUCTION_OUTAGE.migrationSql);
+  const [schemaSql, setSchemaSql] = useState<string>(SAMPLE_PRODUCTION_OUTAGE.schemaSql);
+  const [report, setReport] = useState<AuditReport>(() =>
+    analyzeMigration(SAMPLE_PRODUCTION_OUTAGE.migrationSql, {
+      pgVersion: 16,
+      schemaSql: SAMPLE_PRODUCTION_OUTAGE.schemaSql,
+      sourceName: 'V20261213__billing_orders_upgrade.sql',
+    }),
+  );
+
+  const [graphMode, setGraphMode] = useState<'before' | 'after'>('before');
+  const [activeTab, setActiveTab] = useState<'findings' | 'phases' | 'input'>('findings');
+  const [activePhase, setActivePhase] = useState<0 | 1 | 2>(0);
+  const [busy, setBusy] = useState<boolean>(false);
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<{ tone: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const [createdSubtasks, setCreatedSubtasks] = useState<{ key: string; summary: string }[]>([]);
+  const [a2aSynced, setA2aSynced] = useState<boolean>(false);
+  const [copiedPhase, setCopiedPhase] = useState<boolean>(false);
+  const [dragActive, setDragActive] = useState<boolean>(false);
+  const [selectedSampleId, setSelectedSampleId] = useState<string>(SAMPLE_PRODUCTION_OUTAGE.id);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inForge = isRunningInsideForgeIframe();
+
+  useEffect(() => {
+    if (!inForge) return;
+    let cancelled = false;
+
+    invokeForge<PanelContextResponse>('getPanelContext')
+      .then((ctx) => {
+        if (cancelled || !ctx) return;
+        setIssueKey(ctx.issueKey || '');
+        if (ctx.savedState?.report) {
+          setReport(ctx.savedState.report);
+          if (ctx.savedState.migrationSql) setMigrationSql(ctx.savedState.migrationSql);
+          if (ctx.savedState.schemaSql) setSchemaSql(ctx.savedState.schemaSql);
+          if (ctx.savedState.sourceName) setSourceName(ctx.savedState.sourceName);
+          if (ctx.savedState.createdSubtasks) setCreatedSubtasks(ctx.savedState.createdSubtasks);
+          if (ctx.savedState.taskId && !ctx.savedState.taskId.startsWith('panel-')) {
+            setA2aSynced(true);
+          }
+          return;
+        }
+        if (ctx.detectedSql?.migrationSql) {
+          setMigrationSql(ctx.detectedSql.migrationSql);
+          if (ctx.detectedSql.schemaSql) setSchemaSql(ctx.detectedSql.schemaSql);
+          setSourceName(ctx.detectedSql.sourceName || 'issue-migration.sql');
+          const nextReport = analyzeMigration(ctx.detectedSql.migrationSql, {
+            pgVersion: 16,
+            schemaSql: ctx.detectedSql.schemaSql || undefined,
+            sourceName: ctx.detectedSql.sourceName || 'issue-migration.sql',
+          });
+          setReport(nextReport);
+          setStatusMessage({
+            tone: 'info',
+            text:
+              ctx.detectedSql.attachmentNames.length > 0
+                ? `Loaded attached SQL: ${ctx.detectedSql.attachmentNames.join(', ')}`
+                : `Extracted SQL from ${ctx.issueKey} description.`,
+          });
+        }
+      })
+      .catch(() => {
+        // Standalone fallback already initialized with sample data
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [inForge]);
+
+  const executeAudit = useCallback(
+    async (nextMigration: string, nextSchema: string, nextVer: PgVersion, nextSource: string) => {
+      if (!nextMigration.trim()) {
+        setStatusMessage({ tone: 'error', text: 'Paste or upload PostgreSQL DDL before running analysis.' });
+        return;
+      }
+      setBusy(true);
+      setStatusMessage(null);
+      try {
+        if (inForge) {
+          const res = await invokeForge<{ ok: boolean; report?: AuditReport; error?: string }>('runAudit', {
+            migrationSql: nextMigration,
+            schemaSql: nextSchema,
+            pgVersion: nextVer,
+            sourceName: nextSource,
+          });
+          if (res?.ok && res.report) {
+            setReport(res.report);
+            setGraphMode('before');
+            setStatusMessage({
+              tone: res.report.verdict === 'SAFE' ? 'success' : 'info',
+              text: `Analyzed ${res.report.statementCount} statement(s) for PostgreSQL ${nextVer}. Saved audit state to ${issueKey || 'ticket'}.`,
+            });
+            return;
+          }
+        }
+        const localReport = analyzeMigration(nextMigration, {
+          pgVersion: nextVer,
+          schemaSql: nextSchema || undefined,
+          sourceName: nextSource,
+        });
+        setReport(localReport);
+        setGraphMode('before');
+        setStatusMessage({
+          tone: localReport.verdict === 'SAFE' ? 'success' : 'info',
+          text: `Analyzed ${localReport.statementCount} statement(s) deterministically for PostgreSQL ${nextVer}.`,
+        });
+      } catch (err) {
+        setStatusMessage({
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Failed to run DDL lock audit.',
+        });
+      } finally {
+        setBusy(false);
+      }
+    },
+    [inForge, issueKey],
+  );
+
+  const handleLoadSample = (sampleId: string) => {
+    const sample = BUILTIN_SAMPLES.find((s) => s.id === sampleId) ?? SAMPLE_PRODUCTION_OUTAGE;
+    setSelectedSampleId(sample.id);
+    setMigrationSql(sample.migrationSql);
+    setSchemaSql(sample.schemaSql);
+    setPgVersion(sample.pgVersion);
+    setSourceName(`${sample.id}.sql`);
+    setCreatedSubtasks([]);
+    void executeAudit(sample.migrationSql, sample.schemaSql, sample.pgVersion, `${sample.id}.sql`);
+  };
+
+  const handleFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    let nextMigration = migrationSql;
+    let nextSchema = schemaSql;
+    let nextSource = sourceName;
+
+    for (const file of Array.from(files).slice(0, 4)) {
+      const content = await file.text();
+      if (/schema/i.test(file.name)) {
+        nextSchema = content;
+      } else {
+        nextMigration = content;
+        nextSource = file.name;
+      }
+    }
+
+    setMigrationSql(nextMigration);
+    setSchemaSql(nextSchema);
+    setSourceName(nextSource);
+    await executeAudit(nextMigration, nextSchema, pgVersion, nextSource);
+  };
+
+  const handleCreateSubtasks = async () => {
+    setActionBusy('A');
+    setStatusMessage(null);
+    try {
+      if (inForge) {
+        const res = await invokeForge<{
+          ok: boolean;
+          createdSubtasks?: { key: string; summary: string }[];
+          error?: string;
+        }>('createExpandContractSubtasks', {
+          migrationSql,
+          schemaSql,
+          pgVersion,
+          sourceName,
+        });
+        if (res?.ok && res.createdSubtasks && res.createdSubtasks.length > 0) {
+          setCreatedSubtasks(res.createdSubtasks);
+          setGraphMode('after');
+          setStatusMessage({
+            tone: 'success',
+            text: `Created ${res.createdSubtasks.length} sequenced Expand-Contract Jira sub-tasks: ${res.createdSubtasks.map((s) => s.key).join(', ')}.`,
+          });
+          return;
+        }
+        setStatusMessage({
+          tone: 'error',
+          text: res?.error || 'Could not create Jira sub-tasks in this project.',
+        });
+      } else {
+        const preview = report.plan.phases.map((p, idx) => ({
+          key: `PREVIEW-${idx + 1}`,
+          summary: p.subtaskSummary,
+        }));
+        setCreatedSubtasks(preview);
+        setGraphMode('after');
+        setStatusMessage({
+          tone: 'success',
+          text: 'Preview mode: synthesized 3 sequenced Expand-Contract sub-task payloads.',
+        });
+      }
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleDecisionAction = async (decision: 'B' | 'C') => {
+    setActionBusy(decision);
+    setStatusMessage(null);
+    try {
+      if (inForge) {
+        const res = await invokeForge<{ ok: boolean; error?: string }>('applyDecisionAction', {
+          decision,
+          migrationSql,
+          schemaSql,
+          pgVersion,
+          sourceName,
+        });
+        if (res?.ok) {
+          setStatusMessage({
+            tone: 'success',
+            text:
+              decision === 'B'
+                ? 'Option B applied: posted SET lock_timeout = 2s guardrail SQL comment to this issue.'
+                : 'Option C logged: recorded accountable DBA maintenance-window waiver on this issue.',
+          });
+          return;
+        }
+        setStatusMessage({ tone: 'error', text: res?.error || 'Could not record decision on issue.' });
+      } else {
+        setStatusMessage({
+          tone: 'success',
+          text:
+            decision === 'B'
+              ? 'Preview mode: generated SET lock_timeout = 2s and statement_timeout = 30s guardrail wrapper.'
+              : 'Preview mode: generated accountable DBA maintenance-window waiver record.',
+        });
+      }
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleCopySql = async (sql: string) => {
+    try {
+      await navigator.clipboard.writeText(sql);
+      setCopiedPhase(true);
+      setTimeout(() => setCopiedPhase(false), 1600);
+    } catch {
+      // Clipboard blocked in sandbox
+    }
+  };
+
+  const currentPhase = report.plan.phases[activePhase];
+
+  return (
+    <div
+      className="ls-shell"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragActive(true);
+      }}
+      onDragLeave={() => setDragActive(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragActive(false);
+        void handleFiles(e.dataTransfer.files);
+      }}
+    >
+      {/* Header */}
+      <header className="ls-header">
+        <div className="ls-brand">
+          <svg className="ls-logo" viewBox="0 0 128 128" aria-hidden="true">
+            <rect width="128" height="128" rx="26" fill="#0C66E4" />
+            <ellipse cx="52" cy="40" rx="26" ry="9" fill="none" stroke="#FFFFFF" strokeWidth="6" />
+            <path
+              d="M26 40v42c0 5 11.6 9 26 9 4.5 0 8.8-.4 12.5-1.1"
+              fill="none"
+              stroke="#FFFFFF"
+              strokeWidth="6"
+              strokeLinecap="round"
+            />
+            <path d="M78 40v17" fill="none" stroke="#FFFFFF" strokeWidth="6" strokeLinecap="round" />
+            <rect x="66" y="68" width="38" height="32" rx="7" fill="#FFFFFF" />
+            <path d="M75 68v-8a10 10 0 0 1 20 0v8" fill="none" stroke="#FFFFFF" strokeWidth="6" strokeLinecap="round" />
+            <circle cx="85" cy="82" r="4.5" fill="#0747A6" />
+            <rect x="83" y="84" width="4" height="9" rx="2" fill="#0747A6" />
+          </svg>
+          <div className="ls-title-group">
+            <h1 className="ls-title">LockSmith DDL Audit</h1>
+            <span className="ls-subtitle">
+              PostgreSQL {pgVersion} MVCC lock cascade auditor &amp; Expand-Contract rewriter
+              {issueKey ? ` (${issueKey})` : ''}
+            </span>
+          </div>
+        </div>
+        <div className="ls-header-meta">
+          {a2aSynced && <span className="ls-pill ls-pill-blue">Synced with @LockSmith A2A</span>}
+          <span className={verdictPillClass(report.verdict)} data-testid="verdict-badge">
+            {report.verdict}
+          </span>
+          <span className="ls-pill ls-pill-neutral" data-testid="score-badge">
+            Score {report.safetyScore}/100
+          </span>
+          <span
+            className={
+              report.highestLock === 'ACCESS EXCLUSIVE'
+                ? 'ls-pill ls-pill-crimson'
+                : report.highestLock === 'SHARE' || report.highestLock === 'SHARE ROW EXCLUSIVE'
+                  ? 'ls-pill ls-pill-amber'
+                  : 'ls-pill ls-pill-green'
+            }
+          >
+            {report.highestLock}
+          </span>
+        </div>
+      </header>
+
+      {/* Action Toolbar */}
+      <div className="ls-toolbar">
+        <div className="ls-toolbar-left">
+          <button
+            type="button"
+            className="ls-btn ls-btn-primary"
+            disabled={busy}
+            onClick={() => {
+              void executeAudit(migrationSql, schemaSql, pgVersion, sourceName);
+              setActiveTab('phases');
+            }}
+            data-testid="run-audit-btn"
+          >
+            {busy ? 'Analyzing...' : 'Analyze & Generate 3-Phase SQL'}
+          </button>
+          <button
+            type="button"
+            className="ls-btn"
+            onClick={() => handleLoadSample(SAMPLE_PRODUCTION_OUTAGE.id)}
+            data-testid="load-sample-btn"
+          >
+            Load Sample Outage
+          </button>
+          <button
+            type="button"
+            className="ls-btn"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            Upload .sql
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".sql,text/plain"
+            multiple
+            style={{ display: 'none' }}
+            onChange={(e) => void handleFiles(e.target.files)}
+          />
+        </div>
+
+        <div className="ls-toolbar-right">
+          <select
+            aria-label="Sample migration preset"
+            className="ls-select"
+            value={selectedSampleId}
+            onChange={(e) => handleLoadSample(e.target.value)}
+          >
+            {BUILTIN_SAMPLES.map((s) => (
+              <option key={s.id} value={s.id}>
+                Preset: {s.label}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="PostgreSQL target version"
+            className="ls-select"
+            value={pgVersion}
+            onChange={(e) => {
+              const v = Number(e.target.value) as PgVersion;
+              setPgVersion(v);
+              void executeAudit(migrationSql, schemaSql, v, sourceName);
+            }}
+          >
+            <option value={17}>PG 17</option>
+            <option value={16}>PG 16</option>
+            <option value={15}>PG 15</option>
+            <option value={14}>PG 14</option>
+          </select>
+        </div>
+      </div>
+
+      {statusMessage && (
+        <div
+          className={`ls-banner ${
+            statusMessage.tone === 'success'
+              ? 'ls-banner-success'
+              : statusMessage.tone === 'error'
+                ? 'ls-banner-error'
+                : ''
+          }`}
+          role="status"
+        >
+          {statusMessage.text}
+        </div>
+      )}
+
+      {/* KPI Metrics */}
+      <section className="ls-kpi-strip" aria-label="Migration audit summary metrics">
+        <div className="ls-kpi">
+          <span className="ls-kpi-label">Critical / High Findings</span>
+          <span
+            className={`ls-kpi-value ${report.metrics.criticalCount > 0 ? 'ls-kpi-value-crimson' : 'ls-kpi-value-green'}`}
+          >
+            {report.metrics.criticalCount} / {report.metrics.highCount}
+          </span>
+        </div>
+        <div className="ls-kpi">
+          <span className="ls-kpi-label">FK Cascade Blast Radius</span>
+          <span
+            className={`ls-kpi-value ${report.metrics.tablesCascaded > 0 ? 'ls-kpi-value-amber' : 'ls-kpi-value-green'}`}
+          >
+            {report.metrics.tablesDirectlyLocked} direct, {report.metrics.tablesCascaded} cascaded
+          </span>
+        </div>
+        <div className="ls-kpi">
+          <span className="ls-kpi-label">Full-Table Rewrites</span>
+          <span
+            className={`ls-kpi-value ${report.metrics.tableRewrites > 0 ? 'ls-kpi-value-crimson' : 'ls-kpi-value-green'}`}
+          >
+            {report.metrics.tableRewrites}
+          </span>
+        </div>
+        <div className="ls-kpi">
+          <span className="ls-kpi-label">Rolling-Deploy Breaks</span>
+          <span
+            className={`ls-kpi-value ${report.metrics.rollingDeployBreaks > 0 ? 'ls-kpi-value-crimson' : 'ls-kpi-value-green'}`}
+          >
+            {report.metrics.rollingDeployBreaks}
+          </span>
+        </div>
+      </section>
+
+      {/* Interactive ER Lock Cascade Graph */}
+      <section className="ls-section">
+        <div className="ls-section-head">
+          <h2 className="ls-section-title">Interactive ER Lock Cascade Graph</h2>
+          <div className="ls-segmented" role="group" aria-label="Lock cascade graph state">
+            <button
+              type="button"
+              className="ls-seg-btn"
+              aria-pressed={graphMode === 'before'}
+              onClick={() => setGraphMode('before')}
+              data-testid="graph-before-btn"
+            >
+              Original Migration
+            </button>
+            <button
+              type="button"
+              className="ls-seg-btn"
+              aria-pressed={graphMode === 'after'}
+              onClick={() => setGraphMode('after')}
+              data-testid="graph-after-btn"
+            >
+              After Expand-Contract
+            </button>
+          </div>
+        </div>
+        <CascadeGraphSvg graph={report.cascadeGraph} mode={graphMode} />
+      </section>
+
+      {/* Tabbed Results Workspace */}
+      <section className="ls-section">
+        <div className="ls-tabs" role="tablist" aria-label="LockSmith audit details">
+          <button
+            type="button"
+            role="tab"
+            className="ls-tab"
+            aria-selected={activeTab === 'findings'}
+            onClick={() => setActiveTab('findings')}
+            data-testid="tab-findings"
+          >
+            Findings ({report.findings.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="ls-tab"
+            aria-selected={activeTab === 'phases'}
+            onClick={() => setActiveTab('phases')}
+            data-testid="tab-phases"
+          >
+            3-Phase Expand-Contract SQL
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="ls-tab"
+            aria-selected={activeTab === 'input'}
+            onClick={() => setActiveTab('input')}
+            data-testid="tab-input"
+          >
+            Migration &amp; Schema SQL ({sourceName})
+          </button>
+        </div>
+
+        <div className="ls-tab-body">
+          {activeTab === 'findings' && (
+            <div className="ls-findings-list">
+              {report.findings.length === 0 ? (
+                <div className="ls-banner ls-banner-success">
+                  Zero blocking locks, zero table rewrites, and zero rolling-deploy breakages detected for PostgreSQL {report.pgVersion}.
+                </div>
+              ) : (
+                report.findings.map((f) => (
+                  <article key={f.id} className="ls-finding-row">
+                    <div className="ls-finding-top">
+                      <span className="ls-finding-title">
+                        <span className="ls-code-inline">{f.id}</span> L{f.lineStart}: {f.title}
+                      </span>
+                      <div className="ls-finding-tags">
+                        <span className={severityPillClass(f.severity)}>{f.severity}</span>
+                        <span className="ls-pill ls-pill-neutral">{f.lockLevel}</span>
+                        {f.tableRewrite && <span className="ls-pill ls-pill-crimson">Rewrite</span>}
+                        {f.rollingDeployBreak && <span className="ls-pill ls-pill-amber">Breaks N-1</span>}
+                        {f.requiresManualDbaReview && (
+                          <span className="ls-pill ls-pill-crimson">Manual DBA Review</span>
+                        )}
+                      </div>
+                    </div>
+                    <p className="ls-finding-desc">{f.explanation}</p>
+                    <p className="ls-finding-fix">
+                      <strong>Safe path:</strong> {f.recommendation}
+                    </p>
+                  </article>
+                ))
+              )}
+            </div>
+          )}
+
+          {activeTab === 'phases' && (
+            <div>
+              <div className="ls-phase-tabs">
+                <div className="ls-segmented" role="group" aria-label="Expand-Contract phase selector">
+                  {report.plan.phases.map((p, idx) => (
+                    <button
+                      key={p.filename}
+                      type="button"
+                      className="ls-seg-btn"
+                      aria-pressed={activePhase === idx}
+                      onClick={() => setActivePhase(idx as 0 | 1 | 2)}
+                      data-testid={`phase-btn-${idx + 1}`}
+                    >
+                      {p.filename}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="ls-btn"
+                  onClick={() => void handleCopySql(currentPhase.sql)}
+                >
+                  {copiedPhase ? 'Copied' : `Copy ${currentPhase.filename}`}
+                </button>
+              </div>
+
+              <div className="ls-phase-meta">
+                <span>
+                  <strong>{currentPhase.title}:</strong> {currentPhase.deployOrderNote}
+                </span>
+                <span className="ls-pill ls-pill-green">
+                  {currentPhase.lockLevel} | {currentPhase.runInTransaction ? 'Transactional' : 'No-Tx Required'}
+                </span>
+              </div>
+
+              <pre className="ls-sql-pre" data-testid="phase-sql-output">
+                <code>{currentPhase.sql}</code>
+              </pre>
+
+              <div className="ls-gate-bar">
+                <span className="ls-subtitle">
+                  Human-in-the-loop remediation (or assign this issue to <strong>@LockSmith</strong>):
+                </span>
+                <div className="ls-gate-actions">
+                  <button
+                    type="button"
+                    className="ls-btn ls-btn-primary"
+                    disabled={actionBusy !== null}
+                    onClick={() => void handleCreateSubtasks()}
+                    data-testid="option-a-btn"
+                  >
+                    {actionBusy === 'A'
+                      ? 'Creating 3 Sub-Tasks...'
+                      : 'Option A: Create 3 Sequenced Sub-Tasks'}
+                  </button>
+                  <button
+                    type="button"
+                    className="ls-btn"
+                    disabled={actionBusy !== null}
+                    onClick={() => void handleDecisionAction('B')}
+                    data-testid="option-b-btn"
+                  >
+                    {actionBusy === 'B' ? 'Applying...' : 'Option B: lock_timeout Guardrails'}
+                  </button>
+                  <button
+                    type="button"
+                    className="ls-btn"
+                    disabled={actionBusy !== null}
+                    onClick={() => void handleDecisionAction('C')}
+                    data-testid="option-c-btn"
+                  >
+                    {actionBusy === 'C' ? 'Logging...' : 'Option C: Log DBA Waiver'}
+                  </button>
+                </div>
+              </div>
+
+              {createdSubtasks.length > 0 && (
+                <div className="ls-subtask-list" data-testid="created-subtasks">
+                  {createdSubtasks.map((st) => (
+                    <div key={st.key} className="ls-subtask-chip">
+                      <span className="ls-subtask-key">{st.key}</span>
+                      <span>{st.summary}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'input' && (
+            <div className="ls-editor-grid">
+              <div>
+                <div className="ls-field-label">
+                  <span>Migration SQL ({sourceName})</span>
+                  <span>Drop any .sql file anywhere on panel</span>
+                </div>
+                <textarea
+                  aria-label="Migration SQL"
+                  className={`ls-textarea ${dragActive ? 'ls-dropzone-active' : ''}`}
+                  value={migrationSql}
+                  onChange={(e) => setMigrationSql(e.target.value)}
+                  spellCheck={false}
+                />
+              </div>
+              <div>
+                <div className="ls-field-label">
+                  <span>Optional schema.sql (for FK Cascade Graph &amp; column types)</span>
+                  <button
+                    type="button"
+                    className="ls-btn ls-btn-subtle"
+                    onClick={() => void executeAudit(migrationSql, schemaSql, pgVersion, sourceName)}
+                  >
+                    Re-analyze
+                  </button>
+                </div>
+                <textarea
+                  aria-label="Schema SQL"
+                  className={`ls-textarea ${dragActive ? 'ls-dropzone-active' : ''}`}
+                  value={schemaSql}
+                  onChange={(e) => setSchemaSql(e.target.value)}
+                  spellCheck={false}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+};

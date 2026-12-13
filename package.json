@@ -1,0 +1,31 @@
+{
+  "name": "locksmith",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PostgreSQL migration lock-cascade auditor and zero-downtime Expand-Contract rewriter for Jira",
+  "type": "module",
+  "workspaces": [
+    "packages/core",
+    "apps/remote",
+    "static/panel"
+  ],
+  "scripts": {
+    "build": "npm run build:core && npm run build:remote && npm run build:panel",
+    "build:core": "npm --workspace=@locksmith/core run build",
+    "build:remote": "npm --workspace=@locksmith/remote run build",
+    "build:panel": "npm --workspace=@locksmith/panel run build",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/core/tsconfig.json && tsc --noEmit -p apps/remote/tsconfig.json && tsc --noEmit -p static/panel/tsconfig.json"
+  },
+  "dependencies": {
+    "@forge/api": "^6.1.0",
+    "@forge/resolver": "^1.7.0",
+    "@locksmith/core": "file:packages/core"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.5"
+  }
+}

@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LockSmith Security Overview</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; color: #172B4D; line-height: 1.6; }
+    h1, h2 { color: #091E42; }
+    code { background: #F1F2F4; padding: 2px 5px; border-radius: 3px; font-size: 0.9em; }
+  </style>
+</head>
+<body>
+  <h1>LockSmith Security Overview</h1>
+  <p>Last updated: December 13, 2026</p>
+  <h2>1. Cryptographic Request Authentication</h2>
+  <p>Every request to <code>/a2a/json-rpc</code> is authenticated using Atlassian's Forge Invocation Token (FIT). The remote server validates the RS256 signature against Atlassian's Forge JWKS endpoint, verifies <code>iss = forge/invocation-token</code> and exact app ARI <code>aud</code>, and rejects unauthenticated or mismatched requests with HTTP 401.</p>
+  <h2>2. Least-Privilege Scopes and Tenant Isolation</h2>
+  <p>LockSmith requests only <code>read:jira-work</code>, <code>write:jira-work</code>, <code>read:app-user-token</code>, and <code>read:app-system-token</code>. In-memory task caches and restored Jira Issue Properties are keyed and checked against the verified tenant <code>installationId</code>.</p>
+  <h2>3. SSRF and Fail-Closed Controls</h2>
+  <p>Optional remote SQL URL fetching is strictly restricted to HTTPS URLs on <code>raw.githubusercontent.com</code> and <code>gist.githubusercontent.com</code> with a 256 KB size cap and 5-second timeout. Dynamic procedural DDL (<code>DO $$ ... $$</code>, <code>EXECUTE</code>) fails closed and requires manual DBA review.</p>
+  <h2>4. Reporting Vulnerabilities</h2>
+  <p>Report security issues via <a href="https://github.com/Sid-V5/locksmith/issues">github.com/Sid-V5/locksmith/issues</a>.</p>
+</body>
+</html>

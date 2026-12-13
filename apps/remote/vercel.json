@@ -1,0 +1,26 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/index.mjs": {
+      "maxDuration": 300
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/a2a/json-rpc",
+      "destination": "/api/index.mjs"
+    },
+    {
+      "source": "/healthz",
+      "destination": "/api/index.mjs"
+    },
+    {
+      "source": "/.well-known/agent-card.json",
+      "destination": "/api/index.mjs"
+    },
+    {
+      "source": "/",
+      "destination": "/api/index.mjs"
+    }
+  ]
+}

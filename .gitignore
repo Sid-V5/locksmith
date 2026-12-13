@@ -1,0 +1,15 @@
+node_modules/
+dist/
+build/
+vercel-dist/
+apps/remote/api/
+.vercel/
+.env
+.env.*
+!.env.example
+*.log
+coverage/
+test-results/
+playwright-report/
+.DS_Store
+Thumbs.db
