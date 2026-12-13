@@ -90,6 +90,7 @@ export const App: React.FC = () => {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inForge = isRunningInsideForgeIframe();
+  const [loadingContext, setLoadingContext] = useState<boolean>(() => isRunningInsideForgeIframe());
   const canAutoRewrite = report.plan.applicable && !report.failClosed;
 
   useEffect(() => {
@@ -102,16 +103,23 @@ export const App: React.FC = () => {
     if (!inForge) return;
     let cancelled = false;
 
+    // Synchronize panel theme with host Jira light/dark mode via Forge view.theme
+    import('@forge/bridge')
+      .then((bridge) => bridge.view?.theme?.enable?.())
+      .catch(() => {});
+
     invokeForge<PanelContextResponse>('getPanelContext')
       .then((ctx) => {
         if (cancelled || !ctx) return;
         setIssueKey(ctx.issueKey || '');
         if (ctx.savedState?.report) {
           setReport(ctx.savedState.report);
-          if (ctx.savedState.migrationSql) setMigrationSql(ctx.savedState.migrationSql);
-          if (ctx.savedState.schemaSql) setSchemaSql(ctx.savedState.schemaSql);
-          if (ctx.savedState.sourceName) setSourceName(ctx.savedState.sourceName);
-          if (ctx.savedState.createdSubtasks) setCreatedSubtasks(ctx.savedState.createdSubtasks);
+          setMigrationSql(ctx.savedState.migrationSql ?? '');
+          // Explicitly clear sample schema when the ticket has no schemaSql
+          setSchemaSql(ctx.savedState.schemaSql ?? '');
+          setSourceName(ctx.savedState.sourceName || 'migration.sql');
+          setCreatedSubtasks(ctx.savedState.createdSubtasks ?? []);
+          setSelectedSampleId('');
           if (ctx.savedState.taskId && !ctx.savedState.taskId.startsWith('panel-')) {
             setA2aSynced(true);
           }
@@ -119,8 +127,10 @@ export const App: React.FC = () => {
         }
         if (ctx.detectedSql?.migrationSql) {
           setMigrationSql(ctx.detectedSql.migrationSql);
-          if (ctx.detectedSql.schemaSql) setSchemaSql(ctx.detectedSql.schemaSql);
+          // Explicitly clear sample schema when the ticket has no schemaSql
+          setSchemaSql(ctx.detectedSql.schemaSql ?? '');
           setSourceName(ctx.detectedSql.sourceName || 'issue-migration.sql');
+          setSelectedSampleId('');
           const nextReport = analyzeMigration(ctx.detectedSql.migrationSql, {
             pgVersion: 16,
             schemaSql: ctx.detectedSql.schemaSql || undefined,
@@ -135,10 +145,18 @@ export const App: React.FC = () => {
                 ? `Loaded attached SQL: ${ctx.detectedSql.attachmentNames.join(', ')}${skipped.length > 0 ? ` (skipped: ${skipped.join(', ')})` : ''}`
                 : `Extracted SQL from ${ctx.issueKey} description.`,
           });
+        } else if (ctx.issueKey) {
+          setStatusMessage({
+            tone: 'info',
+            text: `No SQL detected on ${ctx.issueKey} yet. Showing built-in sample outage migration so you can test immediately, or upload/paste your own .sql.`,
+          });
         }
       })
       .catch(() => {
         // Standalone fallback already initialized with sample data
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingContext(false);
       });
 
     return () => {
@@ -394,6 +412,24 @@ export const App: React.FC = () => {
   const displayedScore = showingAfter ? report.postRewriteSafetyScore : report.safetyScore;
   const displayedLock = showingAfter ? report.postRewriteHighestLock : report.highestLock;
 
+  if (loadingContext) {
+    return (
+      <div className="ls-shell">
+        <header className="ls-header">
+          <div className="ls-brand">
+            <div className="ls-title-group">
+              <h1 className="ls-title">LockSmith DDL Audit</h1>
+              <span className="ls-subtitle">Syncing PostgreSQL audit state from Jira issue...</span>
+            </div>
+          </div>
+        </header>
+        <div className="ls-banner" role="status">
+          Loading issue migration context and @LockSmith A2A state...
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       className="ls-shell"
@@ -504,8 +540,13 @@ export const App: React.FC = () => {
             aria-label="Sample migration preset"
             className="ls-select"
             value={selectedSampleId}
-            onChange={(e) => handleLoadSample(e.target.value)}
+            onChange={(e) => {
+              if (e.target.value) handleLoadSample(e.target.value);
+            }}
           >
+            {selectedSampleId === '' && (
+              <option value="">Ticket SQL ({sourceName})</option>
+            )}
             {BUILTIN_SAMPLES.map((s) => (
               <option key={s.id} value={s.id}>
                 Preset: {s.label}

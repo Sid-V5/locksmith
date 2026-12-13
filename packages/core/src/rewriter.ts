@@ -580,9 +580,10 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
         const cname = f.constraintName ?? sanitizeLocalIdent(`${isPrimary ? 'pk' : 'uq'}_${tblNorm}_${cols}`);
         const cnameSql = f.constraintSqlName ?? quoteSqlIdent(cname);
         const idxName = sanitizeLocalIdent(`${cname}_idx`);
+        const nullsClause = f.indexNullsNotDistinct ? ' NULLS NOT DISTINCT' : '';
         expandNonTxLines.push(
           `-- [${f.id}] Build backing unique index concurrently outside transaction block`,
-          `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ${idxName} ON ${tblSql} (${cols});`,
+          `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ${idxName} ON ${tblSql} (${cols})${nullsClause};`,
         );
         phase1MaxLock = higher(phase1MaxLock, 'SHARE UPDATE EXCLUSIVE');
 

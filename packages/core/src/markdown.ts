@@ -72,7 +72,7 @@ export function renderAuditMarkdown(report: AuditReport, issueKey?: string): str
   if (report.findings.length > 0) {
     lines.push(
       '<details>',
-      `<summary>DDL Lock &amp; Rolling-Deploy Findings (${report.findings.length})</summary>`,
+      `<summary>DDL Lock and Rolling-Deploy Findings (${report.findings.length})</summary>`,
       '',
       '| ID | Line | Severity | Lock Level | Table | Impact |',
       '| --- | --- | --- | --- | --- | --- |',

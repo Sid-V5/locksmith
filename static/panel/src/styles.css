@@ -15,20 +15,70 @@
   --crimson-ink: #ae2e24;
   --crimson-bg: #ffeceb;
   --crimson-border: #f87168;
+  --crimson-pill-border: #ffd5d2;
 
   --amber-ink: #974f0c;
   --amber-bg: #fff7d6;
   --amber-border: #e56910;
+  --amber-pill-border: #f5cd47;
 
   --green-ink: #216e4e;
   --green-bg: #dcfff1;
   --green-border: #22a06b;
+  --green-pill-border: #baf3db;
+  --green-soft-bg: #f3fcf8;
+  --green-soft-border: #d3f1e5;
+
+  --blue-pill-border: #cce0ff;
+  --svg-crimson-fill: #fff5f4;
+  --svg-amber-fill: #fffcf0;
+  --svg-blue-fill: #f2f7ff;
+  --svg-green-fill: #f3fcf8;
 
   --radius-sm: 4px;
   --radius-md: 6px;
   --radius-lg: 8px;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+}
+
+/* Automatic Jira Cloud Dark Mode support via @forge/bridge view.theme.enable() */
+[data-color-mode="dark"] {
+  --bg-canvas: #1d2125;
+  --bg-subtle: #22272b;
+  --bg-muted: #2c333a;
+  --border-subtle: #38414a;
+  --border-strong: #454f59;
+  --text-primary: #dee4ea;
+  --text-secondary: #b6c2cf;
+  --text-muted: #8c9bab;
+
+  --accent-blue: #579dff;
+  --accent-blue-hover: #85b8ff;
+  --accent-blue-bg: #1c2b41;
+  --blue-pill-border: #09326c;
+
+  --crimson-ink: #fd9891;
+  --crimson-bg: #42221f;
+  --crimson-border: #f87168;
+  --crimson-pill-border: #5d1f1a;
+
+  --amber-ink: #f5cd47;
+  --amber-bg: #332e1b;
+  --amber-border: #e2b203;
+  --amber-pill-border: #533f04;
+
+  --green-ink: #7ee2b8;
+  --green-bg: #1c3329;
+  --green-border: #4bce97;
+  --green-pill-border: #164b35;
+  --green-soft-bg: #162921;
+  --green-soft-border: #216e4e;
+
+  --svg-crimson-fill: #2f1b19;
+  --svg-amber-fill: #2c2615;
+  --svg-blue-fill: #182538;
+  --svg-green-fill: #162921;
 }
 
 * {
@@ -122,25 +172,25 @@ body {
 .ls-pill-crimson {
   background: var(--crimson-bg);
   color: var(--crimson-ink);
-  border-color: #ffd5d2;
+  border-color: var(--crimson-pill-border);
 }
 
 .ls-pill-amber {
   background: var(--amber-bg);
   color: var(--amber-ink);
-  border-color: #f5cd47;
+  border-color: var(--amber-pill-border);
 }
 
 .ls-pill-green {
   background: var(--green-bg);
   color: var(--green-ink);
-  border-color: #baf3db;
+  border-color: var(--green-pill-border);
 }
 
 .ls-pill-blue {
   background: var(--accent-blue-bg);
   color: var(--accent-blue);
-  border-color: #cce0ff;
+  border-color: var(--blue-pill-border);
 }
 
 .ls-pill-neutral {
@@ -343,7 +393,7 @@ body {
 
 .ls-graph-wrap {
   padding: 10px 12px;
-  background: #ffffff;
+  background: var(--bg-canvas);
   overflow-x: auto;
 }
 
@@ -482,8 +532,8 @@ body {
   margin: 0;
   font-size: 12px;
   color: var(--green-ink);
-  background: #f3fcf8;
-  border: 1px solid #d3f1e5;
+  background: var(--green-soft-bg);
+  border: 1px solid var(--green-soft-border);
   border-radius: var(--radius-sm);
   padding: 5px 8px;
 }
@@ -524,13 +574,13 @@ body {
 .ls-sql-pre {
   margin: 0;
   padding: 10px 12px;
-  background: #f7f8f9;
+  background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.5;
-  color: #172b4d;
+  color: var(--text-primary);
   overflow-x: auto;
   max-height: 240px;
   white-space: pre;
@@ -588,7 +638,7 @@ body {
   padding: 8px 10px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
-  background: #ffffff;
+  background: var(--bg-canvas);
   color: var(--text-primary);
 }
 
@@ -608,13 +658,13 @@ body {
 
 .ls-banner-success {
   background: var(--green-bg);
-  border-color: #baf3db;
+  border-color: var(--green-pill-border);
   color: var(--green-ink);
 }
 
 .ls-banner-error {
   background: var(--crimson-bg);
-  border-color: #ffd5d2;
+  border-color: var(--crimson-pill-border);
   color: var(--crimson-ink);
 }
 
@@ -632,7 +682,7 @@ body {
   padding: 6px 9px;
   border-radius: var(--radius-sm);
   background: var(--green-bg);
-  border: 1px solid #baf3db;
+  border: 1px solid var(--green-pill-border);
   color: var(--green-ink);
   font-size: 12px;
   font-weight: 500;
@@ -642,8 +692,8 @@ body {
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 700;
-  background: #ffffff;
-  border: 1px solid #baf3db;
+  background: var(--bg-canvas);
+  border: 1px solid var(--green-pill-border);
   border-radius: 3px;
   padding: 1px 6px;
 }

@@ -419,4 +419,81 @@ describe('PostgreSQL 14-17 Adversarial Regression Suite', () => {
     );
     expect(cteDml.highestLock).toBe('ROW EXCLUSIVE');
   });
+
+  it('handles RENAME CONSTRAINT as metadata-only passthrough without misparsing as RENAME COLUMN', () => {
+    const report = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE rc RENAME CONSTRAINT rc_pk TO rc_pkey;`,
+      { pgVersion: 17 },
+    );
+    expect(report.verdict).toBe('SAFE');
+    expect(report.findings).toHaveLength(0);
+    expect(report.plan.phases[0].sql).not.toContain('ADD COLUMN');
+    expect(report.plan.phases[0].sql).toContain('RENAME CONSTRAINT rc_pk TO rc_pkey');
+  });
+
+  it('preserves NULLS NOT DISTINCT on ADD CONSTRAINT UNIQUE rewrites', () => {
+    const report = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE users ADD CONSTRAINT uq_email UNIQUE NULLS NOT DISTINCT (email);`,
+      { pgVersion: 17 },
+    );
+    expect(report.plan.applicable).toBe(true);
+    expect(report.plan.phases[0].sql).toContain('NULLS NOT DISTINCT;');
+    expect(report.plan.phases[2].sql).toContain('ADD CONSTRAINT uq_email UNIQUE USING INDEX');
+  });
+
+  it('fails closed on ADD COLUMN BIGSERIAL PRIMARY KEY, inline PRIMARY KEY, GENERATED AS IDENTITY, and savepoint-rolled-back DDL', () => {
+    const serialPk = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE items ADD COLUMN id BIGSERIAL PRIMARY KEY;`,
+      { pgVersion: 17 },
+    );
+    expect(serialPk.failClosed).toBe(true);
+    expect(serialPk.plan.applicable).toBe(false);
+    expect(serialPk.plan.phases[0].sql).toContain('MANUAL DBA REVIEW REQUIRED');
+
+    const identity = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE items ADD COLUMN seq_id BIGINT GENERATED ALWAYS AS IDENTITY;`,
+      { pgVersion: 17 },
+    );
+    expect(identity.failClosed).toBe(true);
+    expect(identity.plan.applicable).toBe(false);
+
+    const inlinePk = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE items ADD COLUMN pk_col UUID PRIMARY KEY;`,
+      { pgVersion: 17 },
+    );
+    expect(inlinePk.failClosed).toBe(true);
+    expect(inlinePk.plan.applicable).toBe(false);
+
+    const spRollback = analyzeMigration(`
+      BEGIN;
+      ALTER TABLE items ADD COLUMN x INT;
+      SAVEPOINT sp1;
+      ALTER TABLE items ADD COLUMN y INT;
+      ROLLBACK TO SAVEPOINT sp1;
+      COMMIT;
+    `);
+    expect(spRollback.failClosed).toBe(true);
+    expect(spRollback.plan.applicable).toBe(false);
+    expect(spRollback.findings.some((f) => f.ruleCode === 'PG_TX_SAVEPOINT_ROLLBACK')).toBe(true);
+  });
+
+  it('sets hasLockTimeout=false when SET LOCAL expires before risky DDL, removes HTML &amp; from Markdown, and aligns SET NOT NULL fix text with Phase 3', () => {
+    const expired = analyzeMigration(`
+      BEGIN;
+      SET LOCAL lock_timeout = '2s';
+      ALTER TABLE orders ADD COLUMN a TEXT;
+      COMMIT;
+      ALTER TABLE orders ADD COLUMN b TEXT;
+    `);
+    expect(expired.hasLockTimeout).toBe(false);
+    expect(expired.findings.some((f) => f.ruleCode === 'PG_MISSING_LOCK_TIMEOUT')).toBe(true);
+
+    const setNn = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE orders ALTER COLUMN email SET NOT NULL;`,
+    );
+    expect(setNn.findings[0].recommendation).toContain('Phase 3: ADD CONSTRAINT');
+    const md = renderAuditMarkdown(setNn, 'PLAT-1');
+    expect(md).not.toContain('&amp;');
+    expect(md).toContain('DDL Lock and Rolling-Deploy Findings');
+  });
 });

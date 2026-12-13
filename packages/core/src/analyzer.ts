@@ -376,7 +376,30 @@ export function analyzeMigration(
       continue;
     }
     if ((t0 === 'ROLLBACK' || t0 === 'ABORT') && t1 === 'TO') {
-      // ROLLBACK TO [SAVEPOINT] stays inside the open transaction!
+      // ROLLBACK TO [SAVEPOINT] stays inside the open transaction, and fails closed if DDL preceded it
+      if (sawDdlInCurrentTx) {
+        pushFinding({
+          ruleCode: 'PG_TX_SAVEPOINT_ROLLBACK',
+          title: 'ROLLBACK TO SAVEPOINT reverts preceding transactional DDL',
+          severity: 'HIGH',
+          lockLevel: 'NONE',
+          tableName: null,
+          secondaryTables: [],
+          lineStart: stmt.lineStart,
+          lineEnd: stmt.lineEnd,
+          sqlSnippet: stmt.rawSql,
+          tableRewrite: false,
+          fullTableScan: false,
+          rollingDeployBreak: false,
+          requiresManualDbaReview: true,
+          autoRewritable: false,
+          explanation:
+            'This script rolls back to a savepoint after executing DDL. Splitting into separate Expand-Contract phases could commit statements the savepoint rollback discards.',
+          recommendation:
+            'Remove rolled-back savepoint branches before synthesizing Expand-Contract phases, or run manually.',
+          pgVersionNotes: `PostgreSQL ${pgVersion} discards DDL executed after the named savepoint while keeping the enclosing transaction open.`,
+        });
+      }
       continue;
     }
     if (t0 === 'COMMIT' || t0 === 'END') {
@@ -1164,9 +1187,23 @@ export function analyzeMigration(
           continue;
         }
 
-        // 10c. RENAME COLUMN or RENAME TO table
+        // 10c. RENAME CONSTRAINT, RENAME COLUMN, or RENAME TO table
         if (a0 === 'RENAME') {
-          if (a1 === 'TO') {
+          if (a1 === 'CONSTRAINT') {
+            // ALTER TABLE ... RENAME CONSTRAINT old TO new is metadata-only and does not break queries
+            highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
+            if (!isLockTimeoutActive()) {
+              if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
+              sawHighRiskLockWithoutTimeout = true;
+            }
+            passthroughDdl.push({
+              sql: `${actionSql};`,
+              runInTransaction: true,
+              lockLevel: 'ACCESS EXCLUSIVE',
+              tableName,
+              stmtIndex: stmt.index,
+            });
+          } else if (a1 === 'TO') {
             const newName = action[2] ? normalizeIdentifier(action[2].value) : 'new_table';
             pushFinding({
               ruleCode: 'PG_ROLLING_DEPLOY_RENAME',
@@ -1382,7 +1419,7 @@ export function analyzeMigration(
                 requiresManualDbaReview: false,
                 autoRewritable: true,
                 explanation: `ALTER COLUMN ${colName} SET NOT NULL without a pre-validated CHECK constraint scans every row of ${tableName} while holding ACCESS EXCLUSIVE, blocking all reads and writes and rejecting inserts from N-1 pods that omit ${colName}.`,
-                recommendation: `Phase 1: ADD CONSTRAINT ${sanitizeLocalIdent(`chk_${tableName}_${colName}_not_null`)} CHECK (${colSqlName} IS NOT NULL) NOT VALID (after app writers stop inserting NULLs). Phase 2: backfill existing NULLs with a business-approved value. Phase 3: VALIDATE CONSTRAINT (SHARE UPDATE EXCLUSIVE) then SET NOT NULL.`,
+                recommendation: `Phase 1: deploy application writers that prevent NULLs in ${colSqlName}. Phase 2: backfill existing NULLs with a business-approved value. Phase 3: ADD CONSTRAINT ${sanitizeLocalIdent(`chk_${tableName}_${colName}_not_null`)} CHECK (${colSqlName} IS NOT NULL) NOT VALID, VALIDATE CONSTRAINT (SHARE UPDATE EXCLUSIVE), then metadata-only SET NOT NULL.`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} validates NOT VALID CHECK constraints with SHARE UPDATE EXCLUSIVE (non-blocking), enabling a millisecond metadata-only SET NOT NULL afterward.`,
               });
             }
@@ -1617,6 +1654,12 @@ export function analyzeMigration(
             const usesExistingIndex = action.some(
               (t, i) => t.upper === 'USING' && action[i + 1]?.upper === 'INDEX',
             );
+            const hasNullsNotDistinct = action.some(
+              (t, i) =>
+                t.upper === 'NULLS' &&
+                action[i + 1]?.upper === 'NOT' &&
+                action[i + 2]?.upper === 'DISTINCT',
+            );
             const uOpen = action.findIndex((t, i) => i > actCursor && t.value === '(');
             const uClose = uOpen !== -1 ? findMatchingParen(action, uOpen) : -1;
             const cols = uOpen !== -1 ? tokensToSql(action.slice(uOpen + 1, uClose)) : 'id';
@@ -1637,6 +1680,7 @@ export function analyzeMigration(
                 constraintSqlName: cnameSql,
                 indexColumns: cols,
                 indexUnique: true,
+                indexNullsNotDistinct: hasNullsNotDistinct,
                 lineStart: stmt.lineStart,
                 lineEnd: stmt.lineEnd,
                 sqlSnippet: actionSql,
@@ -1646,7 +1690,7 @@ export function analyzeMigration(
                 requiresManualDbaReview: false,
                 autoRewritable: true,
                 explanation: `ADD ${head} without USING INDEX builds the backing unique index while holding ACCESS EXCLUSIVE on ${tableName}, blocking all reads and writes.`,
-                recommendation: `Build the index online with CREATE UNIQUE INDEX CONCURRENTLY ${sanitizeLocalIdent(`${cname}_idx`)} ON ${tableSqlName} (${cols}), then attach via ADD CONSTRAINT ${cnameSql} ${head === 'PRIMARY' ? 'PRIMARY KEY' : 'UNIQUE'} USING INDEX ${sanitizeLocalIdent(`${cname}_idx`)}.`,
+                recommendation: `Build the index online with CREATE UNIQUE INDEX CONCURRENTLY ${sanitizeLocalIdent(`${cname}_idx`)} ON ${tableSqlName} (${cols})${hasNullsNotDistinct ? ' NULLS NOT DISTINCT' : ''}, then attach via ADD CONSTRAINT ${cnameSql} ${head === 'PRIMARY' ? 'PRIMARY KEY' : 'UNIQUE'} USING INDEX ${sanitizeLocalIdent(`${cname}_idx`)}.`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} supports attaching a concurrently built unique index via USING INDEX in milliseconds.`,
               });
             } else {
@@ -1716,6 +1760,9 @@ export function analyzeMigration(
             const hasNotNull = colRest.some(
               (t, idx2) => t.upper === 'NOT' && colRest[idx2 + 1]?.upper === 'NULL',
             );
+            const hasPrimaryKey = colRest.some(
+              (t, idx2) => t.upper === 'PRIMARY' && colRest[idx2 + 1]?.upper === 'KEY',
+            );
             const hasGeneratedStored =
               colRest.some((t) => t.upper === 'GENERATED') &&
               colRest.some((t) => t.upper === 'STORED');
@@ -1763,9 +1810,12 @@ export function analyzeMigration(
                     : 'INTEGER';
               const seqName = sanitizeLocalIdent(`${tableName}_${colName}_seq`);
               const seqDefaultExpr = `nextval('${seqName}')`;
+              // Fail closed if GENERATED AS IDENTITY (preserving is_identity=YES requires ADD GENERATED AS IDENTITY post-backfill)
+              // OR if combined with inline PRIMARY KEY (cannot safely drop/skip PRIMARY KEY constraint).
+              const needsManual = hasGeneratedIdentity || hasPrimaryKey;
               pushFinding({
                 ruleCode: 'PG_LOCK_VOLATILE_DEFAULT_REWRITE',
-                title: `ADD COLUMN ${tableName}.${colName} (${colType}) expands to volatile nextval() and rewrites table`,
+                title: `ADD COLUMN ${tableName}.${colName} (${hasGeneratedIdentity ? 'IDENTITY' : colType}${hasPrimaryKey ? ' PRIMARY KEY' : ''}) forces full-table rewrite`,
                 severity: 'CRITICAL',
                 lockLevel: 'ACCESS EXCLUSIVE',
                 tableName,
@@ -1785,10 +1835,12 @@ export function analyzeMigration(
                 tableRewrite: true,
                 fullTableScan: true,
                 rollingDeployBreak: true,
-                requiresManualDbaReview: false,
-                autoRewritable: true,
-                explanation: `${isSerialType ? colType.toUpperCase() : 'GENERATED AS IDENTITY'} implicitly attaches a volatile sequence nextval() default and NOT NULL constraint, forcing PostgreSQL to rewrite every row of ${tableName} under ACCESS EXCLUSIVE.`,
-                recommendation: `Create sequence ${seqName}, add nullable ${colSqlName} ${isSerialType ? baseInt : colType} in Phase 1, backfill in batches in Phase 2, then validate NOT NULL and bind sequence ownership in Phase 3.`,
+                requiresManualDbaReview: needsManual,
+                autoRewritable: !needsManual,
+                explanation: `${isSerialType ? colType.toUpperCase() : 'GENERATED AS IDENTITY'} implicitly attaches a volatile sequence nextval() default and NOT NULL constraint, forcing PostgreSQL to rewrite every row of ${tableName} under ACCESS EXCLUSIVE.${hasPrimaryKey ? ' Inline PRIMARY KEY also builds a blocking unique index and requires explicit PK attachment via USING INDEX.' : ''}${hasGeneratedIdentity ? ' Preserving SQL-standard IDENTITY metadata (is_identity=YES) requires ALTER COLUMN ... ADD GENERATED AS IDENTITY after backfill.' : ''}`,
+                recommendation: needsManual
+                  ? `Add nullable ${colSqlName} ${isSerialType ? baseInt : colType}, backfill unique sequence values in batches, validate NOT NULL, ${hasGeneratedIdentity ? 'attach ADD GENERATED AS IDENTITY + setval, ' : ''}${hasPrimaryKey ? 'build CREATE UNIQUE INDEX CONCURRENTLY, and attach PRIMARY KEY USING INDEX' : 'then cut over'}.`
+                  : `Create sequence ${seqName}, add nullable ${colSqlName} ${isSerialType ? baseInt : colType} in Phase 1, backfill in batches in Phase 2, then validate NOT NULL and bind sequence ownership in Phase 3.`,
                 pgVersionNotes: `PostgreSQL ${pgVersion} cannot use fast defaults for SERIAL or IDENTITY columns on populated tables and rewrites the heap under ACCESS EXCLUSIVE.`,
               });
               emittedColumnFinding = true;
@@ -1918,13 +1970,40 @@ export function analyzeMigration(
                 if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
                 sawHighRiskLockWithoutTimeout = true;
               }
-              if (!hasUnique && refIdx === -1) {
+              if (!hasUnique && !hasPrimaryKey && refIdx === -1) {
                 passthroughDdl.push({
                   sql: `${actionSql};`,
                   runInTransaction: true,
                   lockLevel: 'ACCESS EXCLUSIVE',
                 });
               }
+            }
+
+            if (hasPrimaryKey && !isSerialType && !hasGeneratedIdentity) {
+              pushFinding({
+                ruleCode: 'PG_LOCK_UNIQUE_IMPLICIT_INDEX',
+                title: `Inline PRIMARY KEY on ADD COLUMN ${tableName}.${colName} builds blocking index under ACCESS EXCLUSIVE`,
+                severity: 'CRITICAL',
+                lockLevel: 'ACCESS EXCLUSIVE',
+                tableName,
+                tableSqlName,
+                secondaryTables: [],
+                columnName: colName,
+                columnSqlName: colSqlName,
+                indexColumns: colSqlName,
+                indexUnique: true,
+                lineStart: stmt.lineStart,
+                lineEnd: stmt.lineEnd,
+                sqlSnippet: actionSql,
+                tableRewrite: false,
+                fullTableScan: true,
+                rollingDeployBreak: true,
+                requiresManualDbaReview: true,
+                autoRewritable: false,
+                explanation: `Adding a column with inline PRIMARY KEY forces NOT NULL + synchronous unique index creation under ACCESS EXCLUSIVE on ${tableName}.`,
+                recommendation: `Add nullable ${colSqlName}, backfill unique values, validate NOT NULL, build CREATE UNIQUE INDEX CONCURRENTLY, then attach PRIMARY KEY USING INDEX.`,
+                pgVersionNotes: `PostgreSQL ${pgVersion} builds inline PRIMARY KEY indexes synchronously under ACCESS EXCLUSIVE.`,
+              });
             }
 
             if (hasUnique) {
@@ -2465,7 +2544,7 @@ export function analyzeMigration(
     highestLock,
     statementCount: statements.length,
     hasTransactionBlock,
-    hasLockTimeout: everHadLockTimeout,
+    hasLockTimeout: everHadLockTimeout && !sawHighRiskLockWithoutTimeout,
     hasStatementTimeout: everHadStmtTimeout,
     requiresHumanGate,
     failClosed,

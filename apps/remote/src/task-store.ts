@@ -180,6 +180,14 @@ export class LockSmithTaskStore {
     if (!rawPersisted || rawPersisted.taskId !== taskId) return undefined;
     // Enforce strict tenant isolation even on restored properties
     if (rawPersisted.tenantId && rawPersisted.tenantId !== tenantId) return undefined;
+    // Enforce owner principal check on cold-start restore when no userToken is present
+    if (
+      !scope.forge.userToken &&
+      rawPersisted.ownerPrincipal &&
+      rawPersisted.ownerPrincipal !== scope.forge.principal
+    ) {
+      return undefined;
+    }
 
     const persisted = rehydrateVerifiedIssueState(rawPersisted);
     this.rememberIssueState(tenantId, taskId, persisted);

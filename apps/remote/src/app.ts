@@ -43,7 +43,7 @@ class ForgeTenantUser implements User {
 
 export function buildAgentCard(
   publicBaseUrl: string,
-  version = process.env.LOCKSMITH_VERSION ?? '2.3.0',
+  version = process.env.LOCKSMITH_VERSION ?? '2.4.0',
 ): AgentCard {
   const normalizedBase = publicBaseUrl.replace(/\/+$/, '');
   const bearerRequirement = [

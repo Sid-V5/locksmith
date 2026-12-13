@@ -11,28 +11,28 @@ const TONE_PALETTE: Record<
   { fill: string; stroke: string; badgeBg: string; badgeText: string }
 > = {
   crimson: {
-    fill: '#FFF5F4',
-    stroke: '#E2483D',
-    badgeBg: '#FFECEB',
-    badgeText: '#AE2E24',
+    fill: 'var(--svg-crimson-fill, #FFF5F4)',
+    stroke: 'var(--crimson-border, #E2483D)',
+    badgeBg: 'var(--crimson-bg, #FFECEB)',
+    badgeText: 'var(--crimson-ink, #AE2E24)',
   },
   amber: {
-    fill: '#FFFCF0',
-    stroke: '#E56910',
-    badgeBg: '#FFF7D6',
-    badgeText: '#974F0C',
+    fill: 'var(--svg-amber-fill, #FFFCF0)',
+    stroke: 'var(--amber-border, #E56910)',
+    badgeBg: 'var(--amber-bg, #FFF7D6)',
+    badgeText: 'var(--amber-ink, #974F0C)',
   },
   blue: {
-    fill: '#F2F7FF',
-    stroke: '#1D7AFC',
-    badgeBg: '#E9F2FF',
-    badgeText: '#0C66E4',
+    fill: 'var(--svg-blue-fill, #F2F7FF)',
+    stroke: 'var(--accent-blue, #1D7AFC)',
+    badgeBg: 'var(--accent-blue-bg, #E9F2FF)',
+    badgeText: 'var(--accent-blue, #0C66E4)',
   },
   green: {
-    fill: '#F3FCF8',
-    stroke: '#22A06B',
-    badgeBg: '#DCFFF1',
-    badgeText: '#216E4E',
+    fill: 'var(--svg-green-fill, #F3FCF8)',
+    stroke: 'var(--green-border, #22A06B)',
+    badgeBg: 'var(--green-bg, #DCFFF1)',
+    badgeText: 'var(--green-ink, #216E4E)',
   },
 };
 
@@ -122,7 +122,12 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
     }
 
     if (columns.length === 0) {
-      return { positions: new Map<string, PositionedNode>(), width: 640, height: 140 };
+      return {
+        positions: new Map<string, PositionedNode>(),
+        upstreamSafeParents,
+        width: 640,
+        height: 140,
+      };
     }
 
     const maxRows = Math.max(...columns.map((c) => c.length));
@@ -175,7 +180,7 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
       });
     });
 
-    return { positions, width, height };
+    return { positions, upstreamSafeParents, width, height };
   }, [graph.nodes, graph.edges]);
 
   const activeNode =
@@ -328,8 +333,8 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
                 width="76"
                 height="16"
                 rx="3"
-                fill="#FFFFFF"
-                stroke={isCascadingNow ? '#F5CD47' : '#DFE1E6'}
+                fill="var(--bg-canvas, #FFFFFF)"
+                stroke={isCascadingNow ? 'var(--amber-border, #F5CD47)' : 'var(--border-subtle, #DFE1E6)'}
                 strokeWidth="1"
               />
               <text
@@ -338,7 +343,7 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
                 textAnchor="middle"
                 fontSize="9.5"
                 fontFamily="monospace"
-                fill={isCascadingNow ? '#974F0C' : '#626F86'}
+                fill={isCascadingNow ? 'var(--amber-ink, #974F0C)' : 'var(--text-muted, #626F86)'}
               >
                 {shortCol}
               </text>
@@ -361,7 +366,9 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
                 ? 'Direct Lock'
                 : node.role === 'FK_CASCADE'
                   ? `FK Cascade (Hop ${node.hopDistance})`
-                  : 'Upstream Parent';
+                  : layout.upstreamSafeParents.has(node.table)
+                    ? 'Upstream Parent'
+                    : 'No Blocking Lock';
 
           return (
             <g
@@ -394,11 +401,11 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
                 fontSize="12.5"
                 fontWeight="700"
                 fontFamily="monospace"
-                fill="#172B4D"
+                fill="var(--text-primary, #172B4D)"
               >
                 {node.table.length > 20 ? `${node.table.slice(0, 19)}..` : node.table}
               </text>
-              <text x={x + 11} y={y + 39} fontSize="10.5" fill="#44546F">
+              <text x={x + 11} y={y + 39} fontSize="10.5" fill="var(--text-secondary, #44546F)">
                 {roleCaption}
               </text>
               <rect

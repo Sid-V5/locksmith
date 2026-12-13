@@ -158,4 +158,59 @@ runIsolatedCase('SAMPLE_PRODUCTION_OUTAGE 3-phase Expand-Contract execution', (u
   if (check !== '2500:true') throw new Error(`Unexpected outage result: ${check}`);
 });
 
+// 7. RENAME CONSTRAINT metadata-only passthrough (no junk column)
+runIsolatedCase('RENAME CONSTRAINT executes cleanly without misparsing as RENAME COLUMN', (url) => {
+  psql(`CREATE TABLE rc (id BIGINT CONSTRAINT rc_pk PRIMARY KEY);`, url);
+  const report = analyzeMigration(
+    `SET lock_timeout = '2s'; ALTER TABLE rc RENAME CONSTRAINT rc_pk TO rc_pkey;`,
+    { pgVersion: PG_VERSION },
+  );
+  if (report.verdict !== 'SAFE') throw new Error(`Expected SAFE, got ${report.verdict}`);
+  for (const p of report.plan.phases) execPhase(p.sql, p.runInTransaction, url);
+  const con = psql(`SELECT conname FROM pg_constraint WHERE conname = 'rc_pkey';`, url);
+  if (con !== 'rc_pkey') throw new Error(`Expected rc_pkey constraint, got ${con}`);
+});
+
+// 8. ADD CONSTRAINT UNIQUE NULLS NOT DISTINCT (PG 15+)
+if (PG_VERSION >= 15) {
+  runIsolatedCase('ADD CONSTRAINT UNIQUE NULLS NOT DISTINCT preserves null uniqueness', (url) => {
+    psql(`CREATE TABLE users (id BIGINT PRIMARY KEY, email TEXT);`, url);
+    const report = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE users ADD CONSTRAINT uq_email UNIQUE NULLS NOT DISTINCT (email);`,
+      { pgVersion: PG_VERSION },
+    );
+    if (!report.plan.applicable) throw new Error('Expected plan.applicable=true');
+    for (const p of report.plan.phases) execPhase(p.sql, p.runInTransaction, url);
+    psql(`INSERT INTO users VALUES (1, NULL);`, url);
+    let threwDup = false;
+    try {
+      psql(`INSERT INTO users VALUES (2, NULL);`, url);
+    } catch {
+      threwDup = true;
+    }
+    if (!threwDup) throw new Error('Duplicate NULL was accepted; NULLS NOT DISTINCT was lost!');
+  });
+}
+
+// 9. Fail-closed BIGSERIAL PRIMARY KEY, GENERATED ALWAYS AS IDENTITY, and ROLLBACK TO SAVEPOINT
+runIsolatedCase('Fail-closed BIGSERIAL PRIMARY KEY, IDENTITY, and savepoint rollback withhold SQL', (url) => {
+  psql(`CREATE TABLE t_fc (val TEXT);`, url);
+  for (const sql of [
+    `SET lock_timeout = '2s'; ALTER TABLE t_fc ADD COLUMN id BIGSERIAL PRIMARY KEY;`,
+    `SET lock_timeout = '2s'; ALTER TABLE t_fc ADD COLUMN id BIGINT GENERATED ALWAYS AS IDENTITY;`,
+    `BEGIN; ALTER TABLE t_fc ADD COLUMN x INT; SAVEPOINT sp1; ALTER TABLE t_fc ADD COLUMN y INT; ROLLBACK TO SAVEPOINT sp1; COMMIT;`,
+  ]) {
+    const report = analyzeMigration(sql, { pgVersion: PG_VERSION });
+    if (!report.failClosed || report.plan.applicable) {
+      throw new Error(`Expected failClosed=true, applicable=false for: ${sql}`);
+    }
+    execPhase(report.plan.phases[0].sql, report.plan.phases[0].runInTransaction, url);
+  }
+  const cols = psql(
+    `SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 't_fc';`,
+    url,
+  );
+  if (cols !== '1') throw new Error(`Expected 1 column unchanged, got ${cols}`);
+});
+
 console.log(`All PostgreSQL ${PG_VERSION} replay verifications passed!`);
