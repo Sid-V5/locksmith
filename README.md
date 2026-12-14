@@ -10,7 +10,7 @@ LockSmith prevents PostgreSQL migration outages before deployment by analyzing D
    - Triggered by assigning a Jira issue to `@LockSmith`, `@mention`ing it in comments, or invoking it from Rovo Chat.
    - Authenticates every request using RS256 Forge Invocation Token (FIT) verification against the Atlassian Forge JWKS endpoint and enforces strict per-tenant isolation by `installationId`.
    - Reads Jira issue context, comments, `.sql` attachments (including optional `schema.sql`), and public `raw.githubusercontent.com` `.sql` URLs via `x-forge-oauth-user`.
-   - Streams progress inside collapsed `<details><summary>...</summary></details>` Markdown sections.
+   - Streams pure CommonMark Markdown progress, structured tables, and fenced SQL blocks that render cleanly across Jira Agent Sessions and Rovo Chat with zero raw HTML tags.
    - Persists durable task state (`GetTask`, `CancelTask`, and `input-required` resumption) in Jira Issue Properties (`locksmith-a2a-state`, indexed via `jira:entityProperty`).
 
 2. **Deterministic PostgreSQL 14-17 DDL Lock & Rewrite Engine (`packages/core`)**
@@ -29,7 +29,7 @@ LockSmith prevents PostgreSQL migration outages before deployment by analyzing D
    - Exposes `skills/pg-lock-audit/SKILL.md` (`name: pg-lock-audit`, zero executable scripts) paired with read-only `GET` action `audit-migration-sql` so any Rovo Studio custom agent can run deterministic PostgreSQL lock audits.
 
 5. **Jira Issue Panel (`jira:issuePanel` Custom UI)**
-   - Compact light-mode Atlassian-styled panel on every Jira work item featuring the Interactive ER Lock Cascade Graph (Before vs. After Expand-Contract toggle), 1-click built-in sample outage migrations, drag-and-drop `.sql` upload, PostgreSQL 14-17 target selector, and full Option A / B / C execution. Synchronizes automatically with `@LockSmith` A2A runs via `locksmith-a2a-state`.
+   - Compact Atlassian-styled panel (with automatic Jira Light and Dark Mode theming) on every Jira work item featuring the Interactive ER Lock Cascade Graph (Before vs. After Expand-Contract toggle), 1-click built-in sample outage migrations, drag-and-drop `.sql` upload, PostgreSQL 14-17 target selector, and full Option A / B / C execution. Synchronizes automatically with `@LockSmith` A2A runs via `locksmith-a2a-state`.
 
 ## Repository Layout
 

@@ -316,15 +316,16 @@ describe('LockSmith A2A 1.0 JSON-RPC + SSE Server', () => {
     expect(taskId).toBeTruthy();
     expect(contextId).toBeTruthy();
 
-    // Final event must be TASK_STATE_INPUT_REQUIRED with Option A/B/C prompt and collapsed <details>
+    // Final event must be TASK_STATE_INPUT_REQUIRED with Option A/B/C prompt and pure CommonMark (zero raw HTML)
     const lastResult = events[events.length - 1].result as {
       statusUpdate?: { status: { state: string; message?: { parts?: { text?: string }[] } } };
     };
     expect(lastResult.statusUpdate?.status.state).toBe('TASK_STATE_INPUT_REQUIRED');
     const gateText = lastResult.statusUpdate?.status.message?.parts?.[0]?.text ?? '';
     expect(gateText).toContain('Reply with **A**, **B**, or **C**');
-    expect(gateText).toContain('<details>');
-    expect(gateText).not.toMatch(/<details\s+open/i);
+    expect(gateText).toContain('#### DDL Lock and Rolling-Deploy Findings');
+    expect(gateText).not.toMatch(/<\/?(?:details|summary)\b/i);
+    expect(gateText).not.toContain('\\(');
 
     // Verify Jira Issue Property saved state
     expect(jiraState.properties.has('SCRUM-42')).toBe(true);

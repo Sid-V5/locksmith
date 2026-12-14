@@ -287,13 +287,7 @@ export class LockSmithExecutor implements AgentExecutor {
 
       emitStatus(
         TaskState.TASK_STATE_WORKING,
-        [
-          '<details>',
-          `<summary>Decision received: Option ${decision} - executing remediation workflow...</summary>`,
-          '',
-          `Executing Option **${decision}** for \`${priorState.issueKey || 'current ticket'}\` (tenant \`${tenantId}\`).`,
-          '</details>',
-        ].join('\n'),
+        `Decision received: **Option ${decision}**. Executing remediation workflow for \`${priorState.issueKey || 'current ticket'}\` (tenant \`${tenantId}\`)...`,
       );
 
       const issueKey = priorState.issueKey || invocation.issueKey || '';
@@ -438,13 +432,10 @@ export class LockSmithExecutor implements AgentExecutor {
     emitStatus(
       TaskState.TASK_STATE_WORKING,
       [
-        '<details>',
-        `<summary>Inspecting ${issueKey || 'request'} and extracting PostgreSQL ${invocation.pgVersion} DDL...</summary>`,
-        '',
+        `Inspecting **${issueKey || 'request'}** and extracting PostgreSQL ${invocation.pgVersion} DDL...`,
         `- Invocation type: \`${invocation.invocationType ?? 'DIRECT'}\``,
         `- Target PostgreSQL version: \`${invocation.pgVersion}\``,
         `- Tenant isolation: \`${tenantId}\``,
-        '</details>',
       ].join('\n'),
     );
 
@@ -556,9 +547,7 @@ export class LockSmithExecutor implements AgentExecutor {
     emitStatus(
       TaskState.TASK_STATE_WORKING,
       [
-        '<details>',
-        `<summary>Analyzed ${report.statementCount} statement(s) in ${sourceName} - Verdict: ${report.verdict} (${report.safetyScore}/100)</summary>`,
-        '',
+        `Analyzed **${report.statementCount} statement(s)** in \`${sourceName}\` - Verdict: \`${report.verdict}\` (\`${report.safetyScore}/100\`)`,
         `- Highest MVCC Lock: \`${report.highestLock}\``,
         `- Directly locked tables: ${report.cascadeGraph.directlyLockedTables.join(', ') || 'none'}`,
         `- FK-cascaded tables: ${report.cascadeGraph.cascadedTables.join(', ') || 'none'}`,
@@ -574,7 +563,6 @@ export class LockSmithExecutor implements AgentExecutor {
         ...(skippedGithubUrls.length > 0
           ? [`- External SQL URLs skipped: ${skippedGithubUrls.join(', ')}`]
           : []),
-        '</details>',
       ].join('\n'),
     );
 

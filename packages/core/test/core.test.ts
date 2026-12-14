@@ -627,8 +627,8 @@ describe('3-Phase Expand-Contract SQL Rewriter & Samples', () => {
   });
 });
 
-describe('Jira-Safe Markdown Renderer', () => {
-  it('uses collapsed <details> blocks and NEVER emits <details open> or em dashes', () => {
+describe('Jira & Rovo Chat Safe Markdown Renderer', () => {
+  it('emits pure CommonMark with zero raw HTML, zero HTML entities, zero KaTeX math escapes, and backticked .id refs', () => {
     const report = analyzeMigration(SAMPLE_PRODUCTION_OUTAGE.migrationSql, {
       schemaSql: SAMPLE_PRODUCTION_OUTAGE.schemaSql,
     });
@@ -644,15 +644,20 @@ describe('Jira-Safe Markdown Renderer', () => {
       renderOptionCMarkdown(report, 'eng-user'),
     ];
 
-    for (const [idx, md] of outputs.entries()) {
-      expect(md).not.toMatch(/<details\s+open/i);
-      if (idx < 3) {
-        expect(md).toContain('<details>');
-        expect(md).toContain('<summary>');
-      }
+    for (const md of outputs) {
+      expect(md).not.toMatch(/<\/?(?:details|summary)\b/i);
+      expect(md).not.toMatch(/&(?:lt|gt|amp);/);
+      expect(md).not.toContain('\\(');
+      expect(md).not.toContain('\\)');
       expect(md).not.toContain('\u2014'); // zero em dashes
     }
 
+    expect(outputs[0]).toContain('#### DDL Lock and Rolling-Deploy Findings');
+    expect(outputs[0]).toContain('#### Foreign-Key Lock Cascade Graph');
+    expect(outputs[0]).toContain('`orders.id`');
+    expect(outputs[0]).not.toMatch(/[^`]orders\.id/);
+    // Findings separated by blank line so list items do not swallow the next finding heading
+    expect(outputs[0]).toMatch(/- Fix: [^\n]+\n\n\*\*F-002/);
     expect(outputs[1]).toContain('Reply with **A**, **B**, or **C**');
     expect(outputs[2]).toContain('SCRUM-13');
     expect(outputs[2]).toContain('01_expand.sql');

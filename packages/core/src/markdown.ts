@@ -1,11 +1,5 @@
 import type { AuditReport, Finding } from './types.js';
 
-function escapeMarkdownInline(value: string): string {
-  return value
-    .replace(/\r?\n/g, ' ')
-    .replace(/([\\`*_{}[\]()#+\-.!|<>])/g, '\\$1');
-}
-
 function safeInlineCode(value: string): string {
   const singleLine = value.replace(/\r?\n/g, ' ');
   const matches = singleLine.match(/`+/g);
@@ -23,12 +17,28 @@ function safeCodeFence(content: string, language: string): string {
   return `${fence}${language}\n${trimmed}\n${fence}`;
 }
 
-function escapeSummaryText(value: string): string {
-  return value.replace(/\r?\n/g, ' ').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+/**
+ * Sanitizes text for both Jira Issue Agent Sessions and Rovo Chat CommonMark:
+ * - Strips/neutralizes any raw HTML tags without emitting HTML entities (&lt;/&gt;).
+ * - Never emits \( or \) which Rovo Chat's KaTeX parser turns into inline math.
+ * - Wraps bare *.id column refs (e.g. orders.id) in inline code so GFM autolink
+ *   never turns Indonesia's .id TLD into http://orders.id/.
+ */
+function sanitizeMarkdownText(value: string): string {
+  let clean = value
+    .replace(/\r?\n/g, ' ')
+    // Neutralize any HTML comments or tag tokens from untrusted SQL/titles without raw HTML or entities
+    .replace(/<!--[\s\S]*?-->/g, (comment) => safeInlineCode(comment))
+    .replace(/<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^<>]*)?\/?>/g, (tag) => safeInlineCode(tag))
+    // Guard bare *.id identifiers from being autolinked as http://<table>.id/
+    .replace(/(^|[\s(])([a-zA-Z_][a-zA-Z0-9_]*\.id)\b/g, '$1`$2`');
+  // Avoid stray unclosed '<tag' openers
+  clean = clean.replace(/<(?=[a-zA-Z!/])/g, '< ');
+  return clean;
 }
 
-function escapePipe(value: string): string {
-  return escapeMarkdownInline(value);
+function escapeTableCell(value: string): string {
+  return sanitizeMarkdownText(value).replace(/\|/g, '\\|');
 }
 
 function summarizeBlocked(f: Finding): string {
@@ -42,12 +52,12 @@ function summarizeBlocked(f: Finding): string {
 }
 
 /**
- * Formats a Jira-safe Markdown audit report using collapsed <details> blocks.
- * Never emits <details open>, which Jira rejects.
+ * Formats a pure CommonMark audit report that renders cleanly across
+ * Jira Issue Agent Sessions, Rovo Chat, and Rovo Studio with zero raw HTML.
  */
 export function renderAuditMarkdown(report: AuditReport, issueKey?: string): string {
   const header = issueKey
-    ? `### LockSmith PostgreSQL ${report.pgVersion} DDL Audit (${escapeSummaryText(issueKey)})`
+    ? `### LockSmith PostgreSQL ${report.pgVersion} DDL Audit (${sanitizeMarkdownText(issueKey)})`
     : `### LockSmith PostgreSQL ${report.pgVersion} DDL Audit`;
 
   const lines: string[] = [
@@ -71,39 +81,37 @@ export function renderAuditMarkdown(report: AuditReport, issueKey?: string): str
 
   if (report.findings.length > 0) {
     lines.push(
-      '<details>',
-      `<summary>DDL Lock and Rolling-Deploy Findings (${report.findings.length})</summary>`,
+      `#### DDL Lock and Rolling-Deploy Findings (${report.findings.length})`,
       '',
       '| ID | Line | Severity | Lock Level | Table | Impact |',
       '| --- | --- | --- | --- | --- | --- |',
     );
     for (const f of report.findings) {
       lines.push(
-        `| ${safeInlineCode(f.id)} | L${f.lineStart} | **${f.severity}** | ${safeInlineCode(f.lockLevel)} | ${safeInlineCode(f.tableName ?? 'global')} | ${escapePipe(summarizeBlocked(f))} |`,
+        `| ${safeInlineCode(f.id)} | L${f.lineStart} | **${f.severity}** | ${safeInlineCode(f.lockLevel)} | ${safeInlineCode(f.tableName ?? 'global')} | ${escapeTableCell(summarizeBlocked(f))} |`,
       );
     }
     lines.push('');
     for (const f of report.findings) {
       lines.push(
-        `**${f.id} (${f.ruleCode})**: ${escapeSummaryText(f.title)}`,
-        `- Why: ${escapeSummaryText(f.explanation)}`,
-        `- Fix: ${escapeSummaryText(f.recommendation)}`,
+        `**${f.id} (${f.ruleCode})**: ${sanitizeMarkdownText(f.title)}`,
+        `- Why: ${sanitizeMarkdownText(f.explanation)}`,
+        `- Fix: ${sanitizeMarkdownText(f.recommendation)}`,
+        '',
       );
     }
-    lines.push('</details>', '');
   }
 
   if (report.cascadeGraph.nodes.length > 0) {
     lines.push(
-      '<details>',
-      `<summary>Foreign-Key Lock Cascade Graph (${report.cascadeGraph.directlyLockedTables.length} direct, ${report.cascadeGraph.cascadedTables.length} cascaded)</summary>`,
+      `#### Foreign-Key Lock Cascade Graph (${report.cascadeGraph.directlyLockedTables.length} direct, ${report.cascadeGraph.cascadedTables.length} cascaded)`,
       '',
       '| Table | Role | Before Rewrite | After Expand-Contract | Cascade Detail |',
       '| --- | --- | --- | --- | --- |',
     );
     for (const node of report.cascadeGraph.nodes) {
       lines.push(
-        `| ${safeInlineCode(node.table)} | ${node.role} | ${safeInlineCode(node.beforeLock)} | ${safeInlineCode(node.afterLock)} | ${escapePipe(node.cascadeReason)} |`,
+        `| ${safeInlineCode(node.table)} | ${node.role} | ${safeInlineCode(node.beforeLock)} | ${safeInlineCode(node.afterLock)} | ${escapeTableCell(node.cascadeReason)} |`,
       );
     }
     if (report.cascadeGraph.edges.length > 0) {
@@ -111,11 +119,11 @@ export function renderAuditMarkdown(report: AuditReport, issueKey?: string): str
       for (const edge of report.cascadeGraph.edges) {
         const tag = edge.cascadesLock ? '[CASCADES LOCK]' : '[OK]';
         lines.push(
-          `- ${tag} ${safeInlineCode(`${edge.fromTable}.${edge.fromColumn}`)} -> ${safeInlineCode(`${edge.toTable}.${edge.toColumn}`)}: ${escapeSummaryText(edge.reason)}`,
+          `- ${tag} ${safeInlineCode(`${edge.fromTable}.${edge.fromColumn}`)} -> ${safeInlineCode(`${edge.toTable}.${edge.toColumn}`)}: ${sanitizeMarkdownText(edge.reason)}`,
         );
       }
     }
-    lines.push('</details>', '');
+    lines.push('');
   }
 
   return lines.join('\n').trim();
@@ -159,25 +167,24 @@ export function renderPhasePlanMarkdown(
   const lines: string[] = [
     '### Option A Complete: 3-Phase Zero-Downtime Expand-Contract Plan',
     '',
-    escapeSummaryText(report.plan.summary),
+    sanitizeMarkdownText(report.plan.summary),
     '',
   ];
 
   if (createdSubtasks.length > 0) {
     lines.push('**Sequenced Jira Sub-Tasks Created:**');
     for (const st of createdSubtasks) {
-      lines.push(`- **${escapeSummaryText(st.key)}**: ${escapeSummaryText(st.summary)}`);
+      lines.push(`- **${sanitizeMarkdownText(st.key)}**: ${sanitizeMarkdownText(st.summary)}`);
     }
     lines.push('');
   }
 
   for (const phase of report.plan.phases) {
     lines.push(
-      '<details>',
-      `<summary>${escapeSummaryText(phase.filename)} - ${escapeSummaryText(phase.title)} (${phase.lockLevel}, ${escapeSummaryText(phase.deployOrderNote)})</summary>`,
+      `#### ${safeInlineCode(phase.filename)} - ${sanitizeMarkdownText(phase.title)}`,
+      `*Lock level:* ${safeInlineCode(phase.lockLevel)} | ${sanitizeMarkdownText(phase.deployOrderNote)}`,
       '',
       safeCodeFence(phase.sql, 'sql'),
-      '</details>',
       '',
     );
   }
