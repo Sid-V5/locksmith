@@ -10,6 +10,7 @@
 
   --accent-blue: #0c66e4;
   --accent-blue-hover: #0055cc;
+  --accent-blue-ink: #ffffff;
   --accent-blue-bg: #e9f2ff;
 
   --crimson-ink: #ae2e24;
@@ -55,6 +56,7 @@
 
   --accent-blue: #579dff;
   --accent-blue-hover: #85b8ff;
+  --accent-blue-ink: #1d2125;
   --accent-blue-bg: #1c2b41;
   --blue-pill-border: #09326c;
 
@@ -258,7 +260,7 @@ body {
 .ls-btn-primary {
   background: var(--accent-blue);
   border-color: var(--accent-blue);
-  color: #ffffff;
+  color: var(--accent-blue-ink);
   font-weight: 600;
 }
 

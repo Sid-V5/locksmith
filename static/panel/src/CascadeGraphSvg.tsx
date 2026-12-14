@@ -392,7 +392,7 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
                 height={h}
                 rx="7"
                 fill={colors.fill}
-                stroke={isSelected ? '#0C66E4' : colors.stroke}
+                stroke={isSelected ? 'var(--accent-blue, #0C66E4)' : colors.stroke}
                 strokeWidth={isSelected ? 2.4 : 1.5}
               />
               <text

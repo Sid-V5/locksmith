@@ -104,8 +104,28 @@ export const App: React.FC = () => {
     let cancelled = false;
 
     // Synchronize panel theme with host Jira light/dark mode via Forge view.theme
+    // plus getContext().theme.colorMode fallback for immediate first-paint sync
     import('@forge/bridge')
-      .then((bridge) => bridge.view?.theme?.enable?.())
+      .then(async (bridge) => {
+        try {
+          await bridge.view?.theme?.enable?.();
+        } catch {
+          // Fall through to getContext colorMode check
+        }
+        try {
+          const viewCtx = (await bridge.view?.getContext?.()) as
+            | { theme?: { colorMode?: string } }
+            | undefined;
+          const colorMode = viewCtx?.theme?.colorMode;
+          if (!cancelled && (colorMode === 'dark' || colorMode === 'light')) {
+            if (!document.documentElement.getAttribute('data-color-mode')) {
+              document.documentElement.setAttribute('data-color-mode', colorMode);
+            }
+          }
+        } catch {
+          // Ignore outside Forge host
+        }
+      })
       .catch(() => {});
 
     invokeForge<PanelContextResponse>('getPanelContext')
