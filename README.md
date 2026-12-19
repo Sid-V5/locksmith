@@ -7,7 +7,7 @@ LockSmith prevents PostgreSQL migration outages before deployment by analyzing D
 ## Capabilities
 
 1. **Assignable Jira Teammate (`rovo:agentConnector`, A2A 1.0 JSON-RPC 2.0 + SSE)**
-   - Triggered by assigning a Jira issue to `@LockSmith`, `@mention`ing it in comments, or invoking it from Rovo Chat.
+   - Triggered from Jira's **Agents** picker (leave search blank and scroll to **LockSmith**), unified Assignee, `@mention` in comments, or Rovo Chat.
    - Authenticates every request using RS256 Forge Invocation Token (FIT) verification against the Atlassian Forge JWKS endpoint and enforces strict per-tenant isolation by `installationId`.
    - Reads Jira issue context, comments, `.sql` attachments (including optional `schema.sql`), and public `raw.githubusercontent.com` `.sql` URLs via `x-forge-oauth-user`.
    - Streams pure CommonMark Markdown progress, structured tables, and fenced SQL blocks that render cleanly across Jira Agent Sessions and Rovo Chat with zero raw HTML tags.
@@ -38,7 +38,7 @@ packages/core/         Deterministic PostgreSQL 14-17 DDL parser, lock engine, F
 apps/remote/           A2A 1.0 JSON-RPC 2.0 + SSE remote agent backend (Express + @a2a-js/sdk + jose FIT auth)
 src/                   Forge runtime functions (Rovo action handler + Issue Panel resolver)
 skills/pg-lock-audit/  Reusable Rovo skill definition (SKILL.md)
-static/panel/          React + Vite light-mode Jira Issue Panel with Interactive ER Lock Cascade Graph
+static/panel/          React + Vite Jira Issue Panel (Light & Dark Mode) with Interactive ER Lock Cascade Graph
 resources/icons/       LockSmith SVG avatar
 test/                  Forge handler and manifest compliance tests
 ```
