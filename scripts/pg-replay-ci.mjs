@@ -213,4 +213,40 @@ runIsolatedCase('Fail-closed BIGSERIAL PRIMARY KEY, IDENTITY, and savepoint roll
   if (cols !== '1') throw new Error(`Expected 1 column unchanged, got ${cols}`);
 });
 
+// 10. The rest of the file survives the rewrite: search_path, GRANT, COMMENT and every dropped index
+runIsolatedCase('Keeps search_path, GRANT and COMMENT, and drops every index', (url) => {
+  const schema = `
+    CREATE TABLE orders (id BIGINT PRIMARY KEY, status TEXT, email TEXT, total_cents INTEGER NOT NULL);
+    CREATE INDEX idx_orders_status ON orders (status);
+    CREATE INDEX idx_orders_email ON orders (email);
+  `;
+  psql(
+    `CREATE SCHEMA billing;
+     SET search_path = billing;
+     ${schema}
+     INSERT INTO orders VALUES (1, 'open', 'a@example.com', 2500);`,
+    url,
+  );
+  const report = analyzeMigration(
+    `SET search_path = billing;
+     ALTER TABLE orders ALTER COLUMN total_cents TYPE BIGINT;
+     DROP INDEX idx_orders_status, idx_orders_email;
+     GRANT SELECT ON orders TO PUBLIC;
+     COMMENT ON TABLE orders IS 'Customer orders';`,
+    { schemaSql: schema, pgVersion: PG_VERSION },
+  );
+  if (!report.plan.applicable) throw new Error('Expected plan.applicable=true');
+  for (const p of report.plan.phases) execPhase(p.sql, p.runInTransaction, url);
+  const out = psql(
+    `SELECT concat_ws(':',
+       (SELECT data_type FROM information_schema.columns
+         WHERE table_schema = 'billing' AND table_name = 'orders' AND column_name = 'total_cents'),
+       obj_description('billing.orders'::regclass, 'pg_class'),
+       (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'billing'),
+       has_table_privilege('public', 'billing.orders', 'SELECT'));`,
+    url,
+  );
+  if (out !== 'bigint:Customer orders:1:t') throw new Error(`Unexpected result: ${out}`);
+});
+
 console.log(`All PostgreSQL ${PG_VERSION} replay verifications passed!`);

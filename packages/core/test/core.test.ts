@@ -3,6 +3,7 @@ import {
   analyzeMigration,
   buildSchemaCatalog,
   renderAuditMarkdown,
+  renderChatReport,
   renderDecisionGateMarkdown,
   renderOptionBMarkdown,
   renderOptionCMarkdown,
@@ -546,6 +547,36 @@ describe('Foreign-Key Lock Cascade Graph', () => {
     expect(customersNode?.beforeTone).toBe('green');
   });
 
+  it("says it can't tell when the SQL hides which tables it changes", () => {
+    const report = analyzeMigration(SAMPLE_DYNAMIC_DDL.migrationSql, {
+      schemaSql: SAMPLE_DYNAMIC_DDL.schemaSql,
+    });
+    expect(report.cascadeGraph.nodes).toHaveLength(5);
+    for (const node of report.cascadeGraph.nodes) {
+      expect(node).toMatchObject({ role: 'UNKNOWN', beforeTone: 'neutral', afterTone: 'neutral' });
+    }
+
+    const md = renderAuditMarkdown(report, 'PLAT-1');
+    expect(md).toContain("- Lock blast radius: **can't tell**");
+    expect(md).toContain("- Full-table rewrites: **can't tell** | Rolling-deploy breaks: **can't tell**");
+    expect(md).toContain('| `orders` | UNKNOWN | `UNKNOWN` | `UNKNOWN` |');
+    expect(md).not.toMatch(/\| SAFE \||No blocking lock/);
+  });
+
+  it('keeps the locks it can see when only part of the SQL is hidden', () => {
+    const report = analyzeMigration(
+      `SET lock_timeout = '2s'; ALTER TABLE orders ALTER COLUMN total_cents TYPE BIGINT; ${SAMPLE_DYNAMIC_DDL.migrationSql}`,
+      { schemaSql: SAMPLE_PRODUCTION_OUTAGE.schemaSql },
+    );
+    const role = (table: string) => report.cascadeGraph.nodes.find((n) => n.table === table)?.role;
+    expect(role('orders')).toBe('DIRECT_LOCK');
+    expect(role('invoices')).toBe('FK_CASCADE');
+    expect(role('customers')).toBe('UNKNOWN');
+    expect(renderAuditMarkdown(report)).toContain(
+      '- Lock blast radius: at least **1 direct table(s)**, **3 FK-cascaded table(s)**',
+    );
+  });
+
   it('marks cascading FK edges explicitly', () => {
     const report = analyzeMigration(SAMPLE_PRODUCTION_OUTAGE.migrationSql, {
       schemaSql: SAMPLE_PRODUCTION_OUTAGE.schemaSql,
@@ -642,6 +673,7 @@ describe('Jira & Rovo Chat Safe Markdown Renderer', () => {
       ]),
       renderOptionBMarkdown(report),
       renderOptionCMarkdown(report, 'eng-user'),
+      renderChatReport(report, 'SCRUM-12'),
     ];
 
     for (const md of outputs) {
@@ -663,5 +695,47 @@ describe('Jira & Rovo Chat Safe Markdown Renderer', () => {
     expect(outputs[2]).toContain('01_expand.sql');
     expect(outputs[2]).toContain('02_backfill_batched.sql');
     expect(outputs[2]).toContain('03_contract.sql');
+  });
+
+  it('keeps the chat report short enough for the side panel, with no tables', () => {
+    const report = analyzeMigration(SAMPLE_PRODUCTION_OUTAGE.migrationSql, {
+      schemaSql: SAMPLE_PRODUCTION_OUTAGE.schemaSql,
+    });
+    const md = renderDecisionGateMarkdown(report, 'SCRUM-12');
+
+    expect(md).not.toMatch(/^\|/m);
+    expect(md.length).toBeLessThan(2500);
+    expect(md).toContain("### BLOCK: don't run this yet");
+    expect(md).toContain(`**${report.metrics.criticalCount} critical problems**`);
+    for (const f of report.findings.filter((x) => x.severity === 'CRITICAL')) {
+      expect(md).toContain(`- **Line ${f.lineStart}, critical:**`);
+    }
+    for (const table of report.cascadeGraph.cascadedTables) {
+      expect(md).toContain(`- \`${table}\`, linked to`);
+    }
+    expect(md).toContain('- **A:** Write a safer version');
+  });
+
+  it('caps a long chat report without hiding critical findings behind minor ones', () => {
+    const drops = Array.from({ length: 10 }, (_, i) => `ALTER TABLE t${i} DROP COLUMN c;`);
+    const report = analyzeMigration(['UPDATE a SET b = 1;', ...drops].join('\n'));
+    const md = renderChatReport(report);
+
+    expect(md.match(/, critical:\*\*/g)).toHaveLength(10);
+    expect(md).toContain('2 more in the LockSmith panel.');
+  });
+
+  it('says a safe migration is safe and leaves out Option A when a person has to review the SQL', () => {
+    const safe = renderChatReport(analyzeMigration(SAMPLE_SAFE_MIGRATION.migrationSql, {
+      schemaSql: SAMPLE_SAFE_MIGRATION.schemaSql,
+    }));
+    expect(safe).toContain('### SAFE: no blocking locks found');
+    expect(safe).toContain('Found: nothing serious.');
+
+    const manual = renderDecisionGateMarkdown(
+      analyzeMigration("DO $$ BEGIN EXECUTE 'ALTER TABLE t ADD COLUMN c text'; END $$;"),
+    );
+    expect(manual).toContain('A person needs to review this one.');
+    expect(manual).not.toContain('**A:**');
   });
 });

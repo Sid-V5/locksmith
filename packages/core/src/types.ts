@@ -27,7 +27,7 @@ export type Severity = 'SAFE' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 
 export type Verdict = 'SAFE' | 'WARN' | 'BLOCK';
 
-export type NodeTone = 'crimson' | 'amber' | 'blue' | 'green';
+export type NodeTone = 'crimson' | 'amber' | 'blue' | 'green' | 'neutral';
 
 export interface BlockedOperations {
   reads: boolean;
@@ -84,6 +84,8 @@ export interface TableSchema {
 export interface SchemaCatalog {
   tables: Record<string, TableSchema>;
   foreignKeys: ForeignKeyDef[];
+  /** Index name to table name. Null when two tables have an index with the same name. */
+  indexTables: Record<string, string | null>;
 }
 
 export interface PassthroughDdl {
@@ -93,6 +95,14 @@ export interface PassthroughDdl {
   tableName?: string | null;
   dropsConstraint?: string;
   stmtIndex?: number;
+  /** Runs at the end of Phase 1, because it may mention the new columns. */
+  afterExpand?: boolean;
+}
+
+/** Settings such as search_path that every phase needs to start with and undo. */
+export interface SessionSettings {
+  before: string[];
+  after: string[];
 }
 
 export interface Finding {
@@ -149,7 +159,8 @@ export interface Finding {
 
 export interface CascadeNode {
   table: string;
-  role: 'DIRECT_LOCK' | 'FK_CASCADE' | 'SAFE';
+  /** UNKNOWN: part of the SQL hides which tables it changes, so this one isn't proven free of locks. */
+  role: 'DIRECT_LOCK' | 'FK_CASCADE' | 'SAFE' | 'UNKNOWN';
   beforeLock: LockLevel;
   afterLock: LockLevel;
   beforeTone: NodeTone;

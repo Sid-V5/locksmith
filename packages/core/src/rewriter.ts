@@ -10,6 +10,7 @@ import {
   type PgVersion,
   type RewritePhase,
   type SchemaCatalog,
+  type SessionSettings,
   type Verdict,
 } from './types.js';
 
@@ -19,6 +20,7 @@ interface PlanInput {
   catalog: SchemaCatalog;
   findings: Finding[];
   passthroughDdl: PassthroughDdl[];
+  settings: SessionSettings;
   cascadeGraph: CascadeGraph;
   verdict: Verdict;
   failClosed: boolean;
@@ -92,6 +94,7 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
     catalog,
     findings,
     passthroughDdl,
+    settings,
     cascadeGraph,
     verdict,
     failClosed,
@@ -178,12 +181,16 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
     };
   }
 
+  const setUp =
+    settings.before.length > 0 ? ['-- Settings from the original file', ...settings.before, ''] : [];
+
   const expandTxLines: string[] = [
     `-- Phase 1 (Expand): PostgreSQL ${pgVersion} zero-downtime schema expansion`,
     `-- Safe to deploy BEFORE rolling out new application code.`,
     `SET lock_timeout = '2s';`,
     `SET statement_timeout = '30s';`,
     '',
+    ...setUp,
   ];
   const expandNonTxLines: string[] = [];
   const backfillBlocks: string[] = [
@@ -191,6 +198,7 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
     `-- Execute repeatedly in a runner loop while application dual-writes both legacy and expanded columns.`,
     `SET statement_timeout = '30s';`,
     '',
+    ...setUp,
   ];
   const contractTxLines: string[] = [
     `-- Phase 3 (Contract): Validate constraints online and remove legacy structures`,
@@ -198,6 +206,7 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
     `SET lock_timeout = '2s';`,
     `SET statement_timeout = '60s';`,
     '',
+    ...setUp,
   ];
   const contractNonTxLines: string[] = [];
 
@@ -209,7 +218,7 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
   let phase3MaxLock: LockLevel = 'NONE';
 
   // Preserve ALL safe passthrough DDL statements (no silent drops!)
-  for (const pt of passthroughDdl) {
+  const preserve = (pt: PassthroughDdl) => {
     if (pt.runInTransaction) {
       expandTxLines.push(`-- Preserved original safe statement`, pt.sql, '');
     } else {
@@ -217,7 +226,8 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
     }
     phase1MaxLock = higher(phase1MaxLock, pt.lockLevel);
     hasExpandWork = true;
-  }
+  };
+  passthroughDdl.filter((pt) => !pt.afterExpand).forEach(preserve);
 
   for (const f of findings) {
     const tblNorm = f.tableName ?? 'target_table';
@@ -715,6 +725,8 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
     }
   }
 
+  passthroughDdl.filter((pt) => pt.afterExpand).forEach(preserve);
+
   if (!hasExpandWork && !hasContractWork) {
     expandTxLines.push(
       `-- Original migration already uses online-safe DDL or only needs timeout guardrails.`,
@@ -753,6 +765,13 @@ export function synthesizeExpandContractPlan(input: PlanInput): ExpandContractPl
       `-- =========================================================================`,
       ...contractNonTxLines,
     );
+  }
+
+  if (settings.after.length > 0) {
+    for (const lines of [expandTxLines, backfillBlocks, contractTxLines]) {
+      if (lines[lines.length - 1] !== '') lines.push('');
+      lines.push(...settings.after);
+    }
   }
 
   const lockedList =

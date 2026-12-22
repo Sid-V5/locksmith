@@ -71,6 +71,15 @@ export function sanitizeLocalIdent(raw: string): string {
   return prefixed.slice(0, 63);
 }
 
+/** The rows that follow COPY ... FROM stdin are data, not SQL. They end at a line with \. */
+function endOfCopyRows(sql: string, tokens: Token[], pos: number): number {
+  const readsStdin =
+    tokens[0]?.upper === 'COPY' &&
+    tokens.some((t, i) => t.upper === 'FROM' && tokens[i + 1]?.upper === 'STDIN');
+  const end = readsStdin ? sql.indexOf('\n\\.', pos) : -1;
+  return end === -1 ? -1 : end + 3;
+}
+
 /**
  * Tokenizes PostgreSQL SQL into top-level semicolon-delimited statements while
  * detecting unterminated block comments, strings, dollar quotes, and identifiers.
@@ -160,6 +169,26 @@ export function tokenizeSqlWithDiagnostics(sql: string): TokenizeResult {
       continue;
     }
 
+    // psql commands such as \set or \i end at the line break, not at a semicolon
+    if (ch === '\\') {
+      flushStatement(pos, line);
+      const start = pos;
+      const token = { type: 'symbol' as const, line, column: col };
+      while (pos < len && sql[pos] !== '\n') {
+        advance();
+      }
+      const rawSql = sql.slice(start, pos).trim();
+      const value = rawSql.split(/\s/)[0];
+      statements.push({
+        index: stmtIndex++,
+        rawSql,
+        lineStart: token.line,
+        lineEnd: token.line,
+        tokens: [{ ...token, value, upper: value.toUpperCase() }],
+      });
+      continue;
+    }
+
     if (stmtTokens.length === 0) {
       stmtLineStart = line;
       stmtStartOffset = pos;
@@ -172,6 +201,12 @@ export function tokenizeSqlWithDiagnostics(sql: string): TokenizeResult {
     if (ch === ';') {
       const endOffset = pos;
       const endLine = line;
+      const rowsEnd = endOfCopyRows(sql, stmtTokens, pos);
+      if (rowsEnd !== -1) {
+        advance(rowsEnd - pos);
+        flushStatement(pos, line);
+        continue;
+      }
       advance();
       flushStatement(endOffset, endLine);
       continue;

@@ -59,6 +59,28 @@ export function addForeignKey(catalog: SchemaCatalog, fk: ForeignKeyDef): void {
   }
 }
 
+const indexKey = (name: string): string => normalizeIdentifier(name).split('.').pop() ?? '';
+
+/** Remembers which table a CREATE INDEX belongs to, so DROP INDEX can name the table it locks. */
+export function recordIndex(catalog: SchemaCatalog, tokens: Token[]): void {
+  const onIdx = tokens.findIndex((t) => t.upper === 'ON');
+  let nameIdx = tokens[1]?.upper === 'UNIQUE' ? 3 : 2;
+  if (tokens[nameIdx]?.upper === 'CONCURRENTLY') nameIdx++;
+  if (tokens[nameIdx]?.upper === 'IF') nameIdx += 3;
+  if (onIdx <= nameIdx) return;
+  const index = readQualifiedName(tokens, nameIdx);
+  const table = readQualifiedName(tokens, tokens[onIdx + 1]?.upper === 'ONLY' ? onIdx + 2 : onIdx + 1);
+  if (!index || !table) return;
+  const key = indexKey(index.name);
+  const taken = hasOwn(catalog.indexTables, key) && catalog.indexTables[key] !== table.fullName;
+  catalog.indexTables[key] = taken ? null : table.fullName;
+}
+
+export function findIndexTable(catalog: SchemaCatalog, indexName: string): string | null {
+  const key = indexKey(indexName);
+  return hasOwn(catalog.indexTables, key) ? catalog.indexTables[key] : null;
+}
+
 function findMatchingParen(tokens: Token[], openIdx: number): number {
   let depth = 0;
   for (let i = openIdx; i < tokens.length; i++) {
@@ -492,6 +514,7 @@ export function buildSchemaCatalog(
   const catalog: SchemaCatalog = {
     tables: Object.create(null) as Record<string, TableSchema>,
     foreignKeys: [],
+    indexTables: Object.create(null) as Record<string, string | null>,
   };
 
   const ingest = (sql: string, source: 'schema' | 'migration') => {
@@ -508,6 +531,8 @@ export function buildSchemaCatalog(
         parseCreateTable(stmt.tokens, catalog, source);
       } else if (t0 === 'ALTER' && t1 === 'TABLE') {
         parseAlterTableSchemaHints(stmt.tokens, catalog, source);
+      } else if (t0 === 'CREATE' && (t1 === 'INDEX' || (t1 === 'UNIQUE' && t2 === 'INDEX'))) {
+        recordIndex(catalog, stmt.tokens);
       }
     }
   };

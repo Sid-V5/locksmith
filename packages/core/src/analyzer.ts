@@ -6,9 +6,11 @@ import {
   dropCheckConstraintFromTable,
   ensureTable,
   extractCheckNotNullColumn,
+  findIndexTable,
   getColumn,
   getTable,
   markCheckConstraintValidated,
+  recordIndex,
 } from './schema.js';
 import {
   formatTokenIdent,
@@ -29,6 +31,7 @@ import {
   type PassthroughDdl,
   type PgVersion,
   type SchemaCatalog,
+  type SessionSettings,
   type Token,
   type Verdict,
 } from './types.js';
@@ -135,6 +138,79 @@ const KNOWN_SAFE_DEFAULT_FUNCTIONS = new Set([
   'EXTRACT',
   'DATE_TRUNC',
 ]);
+
+/** Built-in functions that a plain SELECT may call. Any other one could run SQL that isn't in the file. */
+const KNOWN_SELECT_FUNCTIONS = new Set([
+  ...KNOWN_VOLATILE_FUNCTIONS,
+  ...KNOWN_SAFE_DEFAULT_FUNCTIONS,
+  ...`SET_CONFIG CURRENT_SETTING LASTVAL VERSION CURRENT_DATABASE CURRENT_SCHEMA CURRENT_SCHEMAS FORMAT
+  QUOTE_IDENT QUOTE_LITERAL TO_CHAR TO_NUMBER TO_REGCLASS TO_JSON TO_JSONB ROW_TO_JSON LENGTH CHAR_LENGTH
+  OCTET_LENGTH POSITION OVERLAY REPLACE TRANSLATE REVERSE REPEAT INITCAP REGEXP_REPLACE REGEXP_MATCH
+  REGEXP_MATCHES SPLIT_PART LEFT RIGHT LPAD RPAD MD5 ENCODE DECODE COUNT SUM AVG MIN MAX BOOL_AND BOOL_OR
+  EVERY ARRAY_AGG STRING_AGG JSON_AGG JSONB_AGG JSON_OBJECT_AGG JSONB_OBJECT_AGG JSONB_SET UNNEST CARDINALITY
+  ARRAY_LENGTH GENERATE_SERIES ROW_NUMBER RANK DENSE_RANK NTILE LAG LEAD FIRST_VALUE LAST_VALUE AGE DATE_PART
+  MOD POWER SQRT SIGN TRUNC OBJ_DESCRIPTION COL_DESCRIPTION HAS_TABLE_PRIVILEGE HASHTEXT`.split(/\s+/),
+]);
+
+/** Words that can stand before a bracket without being a function call. */
+const NOT_A_CALL = new Set(
+  `IN EXISTS ANY ALL SOME VALUES AND OR NOT AS ON USING WHERE HAVING SELECT FROM JOIN BY OVER FILTER GROUP WHEN
+  THEN ELSE CASE UNION EXCEPT INTERSECT LATERAL ROW ROWS LIMIT OFFSET DISTINCT BETWEEN LIKE ILIKE IS TO SETS CUBE
+  ROLLUP GROUPING BERNOULLI SYSTEM MATERIALIZED RETURNING SET`.split(/\s+/),
+);
+
+/**
+ * Finds a call to a function that isn't built in or defined in this file.
+ * LockSmith can't see what that function does or which tables it locks.
+ */
+function findOutsideCall(tokens: Token[], checkedRoutines: Set<string>): string | null {
+  for (let i = 1; i < tokens.length - 1; i++) {
+    const tok = tokens[i];
+    const prev = tokens[i - 1];
+    if (tokens[i + 1].value !== '(' || (tok.type !== 'word' && tok.type !== 'quoted_ident')) continue;
+    if (tok.type === 'word' && NOT_A_CALL.has(tok.upper)) continue;
+    // Casts such as ::numeric(10, 2) and aliases such as AS t(a, b)
+    if (prev.value === '::' || prev.value === ')' || prev.upper === 'AS') continue;
+    // WITH recent (id) AS (...)
+    const close = findMatchingParen(tokens, i + 1);
+    if (tokens[close + 1]?.upper === 'AS' && /^(\(|NOT|MATERIALIZED)$/.test(tokens[close + 2]?.upper ?? '')) continue;
+
+    const schema = prev.value === '.' ? tokens[i - 2] : undefined;
+    const builtIn =
+      (!schema || schema.upper === 'PG_CATALOG') &&
+      (KNOWN_SELECT_FUNCTIONS.has(tok.upper) || tok.upper.startsWith('PG_'));
+    if (!builtIn && !checkedRoutines.has(normalizeIdentifier(tok.value))) {
+      return schema ? `${schema.value}.${tok.value}` : tok.value;
+    }
+  }
+  return null;
+}
+
+/** psql commands that don't run any SQL. */
+const HARMLESS_PSQL = new Set(
+  '\\SET \\UNSET \\ECHO \\QECHO \\WARN \\TIMING \\PSET \\ENCODING \\X \\T \\A \\CONNINFO \\RESTRICT \\UNRESTRICT'.split(' '),
+);
+
+/** Statements that never hold up reads or writes. Whatever isn't known goes to a person. */
+const HARMLESS_STATEMENTS = new Set(
+  'SELECT VALUES WITH CALL SHOW ANALYZE VACUUM COMMENT GRANT REVOKE COPY MERGE NOTIFY CHECKPOINT'.split(' '),
+);
+
+/** Settings that decide which table a name like "orders" points to, or who owns the change. */
+const PICKS_TABLES = new Set(['SEARCH_PATH', 'SCHEMA', 'ROLE', 'AUTHORIZATION', 'ALL']);
+
+/** Reads SET, RESET and SELECT set_config(...), apart from the timeouts and transaction modes. */
+function readSetting(tokens: Token[]): { picksTables: boolean } | null {
+  if (tokens[0]?.upper === 'SELECT') {
+    const call = tokens.findIndex((t, i) => t.upper === 'SET_CONFIG' && tokens[i + 1]?.value === '(');
+    if (call === -1) return null;
+    return { picksTables: /search_path|role|session_authorization/i.test(tokens[call + 2]?.value ?? '') };
+  }
+  if (tokens[0]?.upper !== 'SET' && tokens[0]?.upper !== 'RESET') return null;
+  const name = tokens.slice(1).find((t) => t.upper !== 'LOCAL' && t.upper !== 'SESSION')?.upper ?? '';
+  if (['LOCK_TIMEOUT', 'STATEMENT_TIMEOUT', 'TRANSACTION', 'CONSTRAINTS', 'CHARACTERISTICS'].includes(name)) return null;
+  return { picksTables: PICKS_TABLES.has(name) };
+}
 
 type DefaultVolatility = 'safe' | 'volatile' | 'unknown_function';
 
@@ -306,6 +382,10 @@ export function analyzeMigration(
   let sawDdlInCurrentTx = false;
   let everHadLockTimeout = false;
   let everHadStmtTimeout = false;
+  const settings: SessionSettings = { before: [], after: [] };
+  const checkedRoutines = new Set<string>();
+  let sawStatement = false;
+  let switchedAtLine: number | null = null;
 
   const isLockTimeoutActive = (): boolean =>
     localLockTimeout !== null ? localLockTimeout : sessionLockTimeout;
@@ -362,6 +442,18 @@ export function analyzeMigration(
     const t0 = tokens[0]?.upper ?? '';
     const t1 = tokens[1]?.upper ?? '';
     const t2 = tokens[2]?.upper ?? '';
+
+    // 0. psql commands that only change how psql itself behaves
+    if (HARMLESS_PSQL.has(t0) && !stmt.rawSql.includes('\\', 1)) continue;
+
+    const setting = readSetting(tokens);
+    if (setting) {
+      const isSwitch = setting.picksTables && sawStatement;
+      if (isSwitch) switchedAtLine ??= stmt.lineStart;
+      const sql = `${stmt.rawSql.replace(/;?\s*$/, '').replace(/^SET\s+LOCAL\s+/i, 'SET ')};`;
+      (isSwitch || t0 === 'RESET' ? settings.after : settings.before).push(sql);
+      if (t0 === 'SELECT') continue;
+    }
 
     // 1. Transaction control (handle SAVEPOINT + ROLLBACK reverting session SETs!)
     if (t0 === 'BEGIN' || (t0 === 'START' && t1 === 'TRANSACTION')) {
@@ -465,6 +557,13 @@ export function analyzeMigration(
         }
         if (parsed.isPositive) everHadStmtTimeout = true;
       }
+      if (['TRANSACTION', 'CONSTRAINTS'].includes(t1) || t2 === 'CHARACTERISTICS') {
+        passthroughDdl.push({
+          sql: `${stmt.rawSql.replace(/;?\s*$/, '')};`,
+          runInTransaction: true,
+          lockLevel: 'NONE',
+        });
+      }
       continue;
     }
     if (t0 === 'RESET') {
@@ -478,6 +577,32 @@ export function analyzeMigration(
       }
       continue;
     }
+
+    if (switchedAtLine !== null) {
+      pushFinding({
+        ruleCode: 'PG_UNKNOWN_DDL_FAIL_CLOSED',
+        title: 'The schema or role changes halfway through this file',
+        severity: 'HIGH',
+        lockLevel: 'NONE',
+        tableName: null,
+        secondaryTables: [],
+        lineStart: switchedAtLine,
+        lineEnd: switchedAtLine,
+        sqlSnippet: settings.after.join('\n'),
+        tableRewrite: false,
+        fullTableScan: false,
+        rollingDeployBreak: false,
+        requiresManualDbaReview: true,
+        autoRewritable: false,
+        explanation:
+          'After this line, the same table name can point to a different table. Splitting the file into phases could change the wrong one.',
+        recommendation: 'Split it into one file per schema and role, then check each file.',
+        pgVersionNotes: `PostgreSQL ${pgVersion} looks up table names with the search_path and role that are set at that moment.`,
+      });
+      switchedAtLine = null;
+      sawStatement = false;
+    }
+    sawStatement = true;
 
     // 3. Fail-closed: DO $$ ... $$ anonymous procedural blocks
     if (t0 === 'DO') {
@@ -565,12 +690,21 @@ export function analyzeMigration(
             'Audit the routine body manually with a DBA and decouple schema mutations from stored routines.',
           pgVersionNotes: `PostgreSQL ${pgVersion} acquires routine DDL locks when the procedure is invoked.`,
         });
+      } else {
+        const nameIdx = tokens.findIndex((t) => t.upper === 'FUNCTION' || t.upper === 'PROCEDURE') + 1;
+        checkedRoutines.add(readQualifiedName(tokens, nameIdx)?.name ?? '');
+        passthroughDdl.push({
+          sql: `${stmt.rawSql.replace(/;?\s*$/, '')};`,
+          runInTransaction: true,
+          lockLevel: 'NONE',
+        });
       }
       continue;
     }
 
     // 5. CREATE [UNIQUE] INDEX [CONCURRENTLY] ... [USING method] (cols) [INCLUDE (...)] [WHERE ...]
     if (t0 === 'CREATE' && (t1 === 'INDEX' || (t1 === 'UNIQUE' && t2 === 'INDEX'))) {
+      recordIndex(catalog, tokens);
       const isUnique = t1 === 'UNIQUE';
       let cursor = isUnique ? 3 : 2;
       const isConcurrent = tokens[cursor]?.upper === 'CONCURRENTLY';
@@ -763,27 +897,33 @@ export function analyzeMigration(
           pgVersionNotes: `PostgreSQL ${pgVersion} requires DROP INDEX CONCURRENTLY to execute outside a transaction block.`,
         });
       } else if (!isConcurrent) {
-        pushFinding({
-          ruleCode: 'PG_LOCK_DROP_INDEX_NOT_CONCURRENT',
-          title: `DROP INDEX without CONCURRENTLY acquires ACCESS EXCLUSIVE (${indexName})`,
-          severity: 'HIGH',
-          lockLevel: 'ACCESS EXCLUSIVE',
-          tableName: null,
-          secondaryTables: [],
-          indexName,
-          indexSqlName,
-          lineStart: stmt.lineStart,
-          lineEnd: stmt.lineEnd,
-          sqlSnippet: stmt.rawSql,
-          tableRewrite: false,
-          fullTableScan: false,
-          rollingDeployBreak: false,
-          requiresManualDbaReview: false,
-          autoRewritable: true,
-          explanation: `DROP INDEX ${indexName} acquires ACCESS EXCLUSIVE on the parent table, blocking all reads and writes while queued.`,
-          recommendation: `Use DROP INDEX CONCURRENTLY IF EXISTS ${indexSqlName} outside a transaction block.`,
-          pgVersionNotes: `PostgreSQL ${pgVersion} supports DROP INDEX CONCURRENTLY using SHARE UPDATE EXCLUSIVE.`,
-        });
+        for (const part of splitTopLevelCommas(tokens.slice(cursor))) {
+          const ref = readQualifiedName(part, 0);
+          const name = ref?.fullName ?? 'unknown_index';
+          const sqlName = ref?.sqlName ?? name;
+          const tableName = findIndexTable(catalog, name);
+          pushFinding({
+            ruleCode: 'PG_LOCK_DROP_INDEX_NOT_CONCURRENT',
+            title: `DROP INDEX without CONCURRENTLY acquires ACCESS EXCLUSIVE (${name})`,
+            severity: 'HIGH',
+            lockLevel: 'ACCESS EXCLUSIVE',
+            tableName,
+            secondaryTables: [],
+            indexName: name,
+            indexSqlName: sqlName,
+            lineStart: stmt.lineStart,
+            lineEnd: stmt.lineEnd,
+            sqlSnippet: stmt.rawSql,
+            tableRewrite: false,
+            fullTableScan: false,
+            rollingDeployBreak: false,
+            requiresManualDbaReview: false,
+            autoRewritable: true,
+            explanation: `DROP INDEX ${name} acquires ACCESS EXCLUSIVE on ${tableName ?? 'the parent table'}, blocking all reads and writes while queued.`,
+            recommendation: `Use DROP INDEX CONCURRENTLY IF EXISTS ${sqlName} outside a transaction block.`,
+            pgVersionNotes: `PostgreSQL ${pgVersion} supports DROP INDEX CONCURRENTLY using SHARE UPDATE EXCLUSIVE.`,
+          });
+        }
       } else {
         highestLock = higherLock(highestLock, 'SHARE UPDATE EXCLUSIVE');
         passthroughDdl.push({
@@ -923,7 +1063,12 @@ export function analyzeMigration(
       if (tokens[refPos]?.upper === 'CONCURRENTLY') refPos++;
       const targetRef = readQualifiedName(tokens, refPos);
       const isTableTarget = tokens[targetIdx]?.upper === 'TABLE';
-      const tableName = isTableTarget ? (targetRef?.fullName ?? null) : null;
+      const isIndexTarget = tokens[targetIdx]?.upper === 'INDEX';
+      const tableName = isTableTarget
+        ? (targetRef?.fullName ?? null)
+        : isIndexTarget && targetRef
+          ? findIndexTable(catalog, targetRef.fullName)
+          : null;
 
       if (isConcurrent && inTransaction) {
         pushFinding({
@@ -953,7 +1098,7 @@ export function analyzeMigration(
           title: 'Non-concurrent REINDEX blocks table writes and indexed reads',
           severity: 'CRITICAL',
           // Table heap holds SHARE (blocks all writes); index relation holds ACCESS EXCLUSIVE
-          lockLevel: isTableTarget ? 'SHARE' : 'ACCESS EXCLUSIVE',
+          lockLevel: tableName ? 'SHARE' : 'ACCESS EXCLUSIVE',
           tableName,
           secondaryTables: [],
           lineStart: stmt.lineStart,
@@ -2372,28 +2517,19 @@ export function analyzeMigration(
       continue;
     }
 
-    // 13. Read-only / benign statements (SELECT, ANALYZE, COMMENT, CREATE SEQUENCE, CREATE VIEW)
-    if (['SELECT', 'COMMENT', 'ANALYZE'].includes(t0)) {
-      continue;
-    }
-    if (
-      t0 === 'CREATE' &&
-      (t1 === 'SEQUENCE' || t1 === 'VIEW' || (t1 === 'OR' && tokens[3]?.upper === 'VIEW'))
-    ) {
-      passthroughDdl.push({
-        sql: `${stmt.rawSql.replace(/;?\s*$/, '')};`,
-        runInTransaction: true,
-        lockLevel: 'NONE',
-      });
-      continue;
-    }
-
-    // 14. Fail-closed on any other unrecognized DDL statement (e.g. ALTER VIEW, DROP SCHEMA, etc.)
-    if (['ALTER', 'DROP', 'CREATE', 'REFRESH'].includes(t0)) {
+    // 13. Fail-closed on code that isn't in this file: procedures, custom functions and psql includes
+    const isPsql = t0.startsWith('\\');
+    const routine =
+      t0 === 'CALL' || t0 === 'SELECT' || t0 === 'WITH' || t0 === 'VALUES'
+        ? findOutsideCall(tokens, checkedRoutines)
+        : null;
+    if (isPsql || routine) {
       pushFinding({
-        ruleCode: 'PG_UNKNOWN_DDL_FAIL_CLOSED',
-        title: `Unverified DDL statement (${t0} ${t1}) requires manual DBA review`,
-        severity: 'HIGH',
+        ruleCode: isPsql || t0 === 'CALL' ? 'PG_DYNAMIC_DDL_FAIL_CLOSED' : 'PG_UNKNOWN_DDL_FAIL_CLOSED',
+        title: isPsql
+          ? `${tokens[0].value} runs something that isn't in this file`
+          : `${routine}() runs code that isn't in this file`,
+        severity: isPsql || t0 === 'CALL' ? 'CRITICAL' : 'HIGH',
         lockLevel: 'ACCESS EXCLUSIVE',
         tableName: null,
         secondaryTables: [],
@@ -2405,11 +2541,60 @@ export function analyzeMigration(
         rollingDeployBreak: false,
         requiresManualDbaReview: true,
         autoRewritable: false,
-        explanation: `LockSmith does not have a verified online rewrite rule for "${t0} ${t1}" and fails closed to manual DBA review.`,
-        recommendation: 'Verify PostgreSQL lock modes in staging with pg_locks before production rollout.',
-        pgVersionNotes: `PostgreSQL ${pgVersion} DDL statements outside explicit online forms can acquire ACCESS EXCLUSIVE.`,
+        explanation: `LockSmith reads SQL without running it, so it can't see what ${isPsql ? `"${stmt.rawSql}"` : `${routine}()`} does or which tables it locks.`,
+        recommendation: isPsql
+          ? 'Paste the SQL it runs into this file, or check that file on its own.'
+          : `Add the CREATE FUNCTION or CREATE PROCEDURE for ${routine}() to this file, or ask a DBA to check it.`,
+        pgVersionNotes: `PostgreSQL ${pgVersion} takes these locks only when the code runs.`,
       });
+      continue;
     }
+
+    // 14. Statements that never hold up reads or writes. They stay in the plan.
+    if (HARMLESS_STATEMENTS.has(t0)) {
+      const writesRows = t0 === 'COPY' || t0 === 'MERGE';
+      if (writesRows) highestLock = higherLock(highestLock, 'ROW EXCLUSIVE');
+      passthroughDdl.push({
+        sql: stmt.rawSql.endsWith('\\.') ? stmt.rawSql : `${stmt.rawSql.replace(/;?\s*$/, '')};`,
+        runInTransaction: t0 !== 'VACUUM',
+        lockLevel: writesRows ? 'ROW EXCLUSIVE' : 'NONE',
+        afterExpand: !writesRows,
+      });
+      continue;
+    }
+    if (
+      t0 === 'CREATE' &&
+      (['SEQUENCE', 'VIEW', 'TYPE', 'DOMAIN', 'SCHEMA', 'EXTENSION', 'ROLE', 'USER'].includes(t1) ||
+        (t1 === 'OR' && tokens[3]?.upper === 'VIEW'))
+    ) {
+      passthroughDdl.push({
+        sql: `${stmt.rawSql.replace(/;?\s*$/, '')};`,
+        runInTransaction: true,
+        lockLevel: 'NONE',
+      });
+      continue;
+    }
+
+    // 15. Fail-closed on every other statement (e.g. ALTER VIEW, DROP SCHEMA, or a typo)
+    pushFinding({
+      ruleCode: 'PG_UNKNOWN_DDL_FAIL_CLOSED',
+      title: `Unverified DDL statement (${t0} ${t1}) requires manual DBA review`,
+      severity: 'HIGH',
+      lockLevel: 'ACCESS EXCLUSIVE',
+      tableName: null,
+      secondaryTables: [],
+      lineStart: stmt.lineStart,
+      lineEnd: stmt.lineEnd,
+      sqlSnippet: stmt.rawSql,
+      tableRewrite: false,
+      fullTableScan: false,
+      rollingDeployBreak: false,
+      requiresManualDbaReview: true,
+      autoRewritable: false,
+      explanation: `LockSmith does not have a verified online rewrite rule for "${t0} ${t1}" and fails closed to manual DBA review.`,
+      recommendation: 'Verify PostgreSQL lock modes in staging with pg_locks before production rollout.',
+      pgVersionNotes: `PostgreSQL ${pgVersion} DDL statements outside explicit online forms can acquire ACCESS EXCLUSIVE.`,
+    });
   }
 
   // Check for cross-statement ordering conflict: dropping a constraint that was added earlier in the same migration
@@ -2513,6 +2698,7 @@ export function analyzeMigration(
     catalog,
     findings,
     passthroughDdl,
+    settings,
     cascadeGraph,
     verdict,
     failClosed,

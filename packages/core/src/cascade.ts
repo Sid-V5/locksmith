@@ -21,6 +21,23 @@ function toneForLock(lock: LockLevel, isCascade = false): NodeTone {
   return 'green';
 }
 
+/** True when part of the SQL can't be read, or decides what to run while it runs. */
+export function hasUnreadableSql(findings: Finding[]): boolean {
+  return findings.some(
+    (f) => f.tableName === null && /^PG_(DYNAMIC_DDL|UNKNOWN_DDL|SYNTAX)_/.test(f.ruleCode),
+  );
+}
+
+const locksUnnamedTable = (f: Finding): boolean =>
+  f.tableName === null &&
+  f.ruleCode !== 'PG_MISSING_LOCK_TIMEOUT' &&
+  LOCK_RANK[f.lockLevel] >= LOCK_RANK.SHARE;
+
+/** True when a table may get locked and LockSmith can't tell which one. */
+export function hidesTables(findings: Finding[]): boolean {
+  return hasUnreadableSql(findings) || findings.some(locksUnnamedTable);
+}
+
 /**
  * Builds the Foreign-Key Lock Cascade Graph showing direct lock holders
  * (crimson/amber) and downstream tables whose FK key-share validation (ROW SHARE)
@@ -173,6 +190,9 @@ export function buildCascadeGraph(
     };
   });
 
+  const hidden = hidesTables(findings);
+  const hiddenAfter =
+    hasUnreadableSql(findings) || findings.some((f) => locksUnnamedTable(f) && !f.autoRewritable);
   const nodes: CascadeNode[] = Array.from(allTables)
     .sort()
     .map((table) => {
@@ -211,6 +231,20 @@ export function buildCascadeGraph(
           columnCount: colCount,
         };
       }
+      if (hidden) {
+        return {
+          table,
+          role: 'UNKNOWN',
+          beforeLock: 'NONE',
+          afterLock: 'NONE',
+          beforeTone: 'neutral',
+          afterTone: hiddenAfter ? 'neutral' : 'green',
+          hopDistance: -1,
+          cascadeReason: "LockSmith can't tell if this SQL locks this table. A person has to check it.",
+          findingIds: [],
+          columnCount: colCount,
+        };
+      }
       return {
         table,
         role: 'SAFE',
@@ -225,7 +259,7 @@ export function buildCascadeGraph(
       };
     });
 
-  const roleOrder = { DIRECT_LOCK: 0, FK_CASCADE: 1, SAFE: 2 };
+  const roleOrder = { DIRECT_LOCK: 0, FK_CASCADE: 1, SAFE: 2, UNKNOWN: 2 };
   nodes.sort((a, b) => {
     if (roleOrder[a.role] !== roleOrder[b.role]) return roleOrder[a.role] - roleOrder[b.role];
     if (a.role === 'DIRECT_LOCK' && LOCK_RANK[a.beforeLock] !== LOCK_RANK[b.beforeLock]) {
