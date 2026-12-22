@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   analyzeMigration,
   BUILTIN_SAMPLES,
+  hasUnreadableSql,
+  hidesTables,
   SAMPLE_PRODUCTION_OUTAGE,
   type AuditReport,
   type PgVersion,
@@ -22,6 +24,7 @@ interface SavedIssueState {
   sourceName?: string;
   migrationSql?: string;
   schemaSql?: string;
+  pgVersion?: PgVersion;
   report?: AuditReport;
   createdSubtasks?: { key: string; summary: string }[];
   waiverActor?: string;
@@ -32,6 +35,8 @@ interface PanelContextResponse {
   issueKey: string;
   projectKey: string;
   savedState: SavedIssueState | null;
+  /** True when the result shown is the one the @LockSmith agent made. */
+  synced?: boolean;
   detectedSql: {
     migrationSql: string;
     schemaSql: string;
@@ -39,6 +44,21 @@ interface PanelContextResponse {
     attachmentNames: string[];
     skippedAttachments?: string[];
   } | null;
+}
+
+interface SqlSource {
+  migrationSql: string;
+  schemaSql: string;
+  sourceName: string;
+}
+
+const TICKET_SQL = 'ticket';
+const OWN_SQL = 'own';
+
+/** Which entry of the SQL list a saved check belongs to. */
+function sourceOf(migrationSql: string, ticketSql: SqlSource | null): string {
+  if (ticketSql && ticketSql.migrationSql.trim() === migrationSql.trim()) return TICKET_SQL;
+  return BUILTIN_SAMPLES.find((s) => s.migrationSql.trim() === migrationSql.trim())?.id ?? OWN_SQL;
 }
 
 function isRunningInsideForgeIframe(): boolean {
@@ -87,11 +107,14 @@ export const App: React.FC = () => {
   const [copiedPhase, setCopiedPhase] = useState<boolean>(false);
   const [dragActive, setDragActive] = useState<boolean>(false);
   const [selectedSampleId, setSelectedSampleId] = useState<string>(SAMPLE_PRODUCTION_OUTAGE.id);
+  const [ticketSql, setTicketSql] = useState<SqlSource | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inForge = isRunningInsideForgeIframe();
   const [loadingContext, setLoadingContext] = useState<boolean>(() => isRunningInsideForgeIframe());
   const canAutoRewrite = report.plan.applicable && !report.failClosed;
+  const hidden = hidesTables(report.findings);
+  const unreadable = hasUnreadableSql(report.findings);
 
   useEffect(() => {
     if (!canAutoRewrite && graphMode === 'after') {
@@ -132,16 +155,34 @@ export const App: React.FC = () => {
       .then((ctx) => {
         if (cancelled || !ctx) return;
         setIssueKey(ctx.issueKey || '');
+        const onTicket: SqlSource | null = ctx.detectedSql?.migrationSql
+          ? {
+              migrationSql: ctx.detectedSql.migrationSql,
+              schemaSql: ctx.detectedSql.schemaSql ?? '',
+              sourceName: ctx.detectedSql.sourceName || 'issue-migration.sql',
+            }
+          : null;
+        setTicketSql(onTicket);
         if (ctx.savedState?.report) {
+          const saved = ctx.savedState.migrationSql ?? '';
           setReport(ctx.savedState.report);
-          setMigrationSql(ctx.savedState.migrationSql ?? '');
+          setMigrationSql(saved);
           // Explicitly clear sample schema when the ticket has no schemaSql
           setSchemaSql(ctx.savedState.schemaSql ?? '');
           setSourceName(ctx.savedState.sourceName || 'migration.sql');
+          setPgVersion(ctx.savedState.pgVersion ?? 16);
           setCreatedSubtasks(ctx.savedState.createdSubtasks ?? []);
-          setSelectedSampleId('');
-          if (ctx.savedState.taskId && !ctx.savedState.taskId.startsWith('panel-')) {
-            setA2aSynced(true);
+          setSelectedSampleId(sourceOf(saved, onTicket));
+          setA2aSynced(ctx.synced === true);
+          if (
+            onTicket &&
+            sourceOf(saved, onTicket) === OWN_SQL &&
+            ctx.savedState.sourceName === onTicket.sourceName
+          ) {
+            setStatusMessage({
+              tone: 'info',
+              text: `The SQL on ${ctx.issueKey} has changed since this check. Choose "Ticket SQL" in the list to check the new version.`,
+            });
           }
           return;
         }
@@ -150,7 +191,7 @@ export const App: React.FC = () => {
           // Explicitly clear sample schema when the ticket has no schemaSql
           setSchemaSql(ctx.detectedSql.schemaSql ?? '');
           setSourceName(ctx.detectedSql.sourceName || 'issue-migration.sql');
-          setSelectedSampleId('');
+          setSelectedSampleId(TICKET_SQL);
           const nextReport = analyzeMigration(ctx.detectedSql.migrationSql, {
             pgVersion: 16,
             schemaSql: ctx.detectedSql.schemaSql || undefined,
@@ -194,7 +235,13 @@ export const App: React.FC = () => {
       setStatusMessage(null);
       try {
         if (inForge) {
-          const res = await invokeForge<{ ok: boolean; report?: AuditReport; error?: string }>('runAudit', {
+          const res = await invokeForge<{
+            ok: boolean;
+            report?: AuditReport;
+            savedState?: SavedIssueState;
+            synced?: boolean;
+            error?: string;
+          }>('runAudit', {
             migrationSql: nextMigration,
             schemaSql: nextSchema,
             pgVersion: nextVer,
@@ -202,6 +249,8 @@ export const App: React.FC = () => {
           });
           if (res?.ok && res.report) {
             setReport(res.report);
+            setCreatedSubtasks(res.savedState?.createdSubtasks ?? []);
+            setA2aSynced(res.synced === true);
             setGraphMode('before');
             setStatusMessage({
               tone: res.report.verdict === 'SAFE' ? 'success' : 'info',
@@ -244,6 +293,15 @@ export const App: React.FC = () => {
     void executeAudit(sample.migrationSql, sample.schemaSql, sample.pgVersion, `${sample.id}.sql`);
   };
 
+  const handleLoadTicketSql = () => {
+    if (!ticketSql) return;
+    setSelectedSampleId(TICKET_SQL);
+    setMigrationSql(ticketSql.migrationSql);
+    setSchemaSql(ticketSql.schemaSql);
+    setSourceName(ticketSql.sourceName);
+    void executeAudit(ticketSql.migrationSql, ticketSql.schemaSql, pgVersion, ticketSql.sourceName);
+  };
+
   const handleFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     let nextMigration = migrationSql;
@@ -276,6 +334,7 @@ export const App: React.FC = () => {
     setMigrationSql(nextMigration);
     setSchemaSql(nextSchema);
     setSourceName(nextSource);
+    setSelectedSampleId(sourceOf(nextMigration, ticketSql));
     await executeAudit(nextMigration, nextSchema, pgVersion, nextSource);
   };
 
@@ -431,6 +490,9 @@ export const App: React.FC = () => {
   const displayedVerdict = showingAfter ? report.postRewriteVerdict : report.verdict;
   const displayedScore = showingAfter ? report.postRewriteSafetyScore : report.safetyScore;
   const displayedLock = showingAfter ? report.postRewriteHighestLock : report.highestLock;
+  // A safe Phase 1 still takes ACCESS EXCLUSIVE for catalog-only changes such as ADD COLUMN
+  const briefLock =
+    showingAfter && displayedVerdict === 'SAFE' && displayedLock === 'ACCESS EXCLUSIVE';
 
   if (loadingContext) {
     return (
@@ -492,25 +554,27 @@ export const App: React.FC = () => {
           </div>
         </div>
         <div className="ls-header-meta">
-          {a2aSynced && <span className="ls-pill ls-pill-blue">Synced with @LockSmith A2A</span>}
+          {a2aSynced && <span className="ls-pill ls-pill-blue">Synced with @LockSmith</span>}
           <span className={verdictPillClass(displayedVerdict)} data-testid="verdict-badge">
             {showingAfter ? `Phase 1 ${displayedVerdict}` : displayedVerdict}
           </span>
           <span className="ls-pill ls-pill-neutral" data-testid="score-badge">
             {showingAfter
-              ? `Phase 1 Score ${report.safetyScore} -> ${displayedScore}/100`
+              ? `Score ${report.safetyScore} -> ${displayedScore}/100`
               : `Score ${displayedScore}/100`}
           </span>
           <span
             className={
-              displayedLock === 'ACCESS EXCLUSIVE'
-                ? 'ls-pill ls-pill-crimson'
-                : displayedLock === 'SHARE' || displayedLock === 'SHARE ROW EXCLUSIVE'
-                  ? 'ls-pill ls-pill-amber'
-                  : 'ls-pill ls-pill-green'
+              briefLock
+                ? 'ls-pill ls-pill-neutral'
+                : displayedLock === 'ACCESS EXCLUSIVE'
+                  ? 'ls-pill ls-pill-crimson'
+                  : displayedLock === 'SHARE' || displayedLock === 'SHARE ROW EXCLUSIVE'
+                    ? 'ls-pill ls-pill-amber'
+                    : 'ls-pill ls-pill-green'
             }
           >
-            {displayedLock}
+            {briefLock ? 'ACCESS EXCLUSIVE (brief)' : displayedLock}
           </span>
         </div>
       </header>
@@ -561,12 +625,12 @@ export const App: React.FC = () => {
             className="ls-select"
             value={selectedSampleId}
             onChange={(e) => {
-              if (e.target.value) handleLoadSample(e.target.value);
+              if (e.target.value === TICKET_SQL) handleLoadTicketSql();
+              else if (e.target.value !== OWN_SQL) handleLoadSample(e.target.value);
             }}
           >
-            {selectedSampleId === '' && (
-              <option value="">Ticket SQL ({sourceName})</option>
-            )}
+            {ticketSql && <option value={TICKET_SQL}>Ticket SQL ({ticketSql.sourceName})</option>}
+            {selectedSampleId === OWN_SQL && <option value={OWN_SQL}>Your SQL ({sourceName})</option>}
             {BUILTIN_SAMPLES.map((s) => (
               <option key={s.id} value={s.id}>
                 Preset: {s.label}
@@ -619,25 +683,27 @@ export const App: React.FC = () => {
         <div className="ls-kpi">
           <span className="ls-kpi-label">FK Cascade Blast Radius</span>
           <span
-            className={`ls-kpi-value ${report.metrics.tablesCascaded > 0 ? 'ls-kpi-value-amber' : 'ls-kpi-value-green'}`}
+            className={`ls-kpi-value ${report.metrics.tablesCascaded > 0 ? 'ls-kpi-value-amber' : hidden ? '' : 'ls-kpi-value-green'}`}
           >
-            {report.metrics.tablesDirectlyLocked} direct, {report.metrics.tablesCascaded} cascaded
+            {hidden && report.metrics.tablesDirectlyLocked === 0
+              ? "Can't tell"
+              : `${hidden ? 'At least ' : ''}${report.metrics.tablesDirectlyLocked} direct, ${report.metrics.tablesCascaded} cascaded`}
           </span>
         </div>
         <div className="ls-kpi">
           <span className="ls-kpi-label">Full-Table Rewrites</span>
           <span
-            className={`ls-kpi-value ${report.metrics.tableRewrites > 0 ? 'ls-kpi-value-crimson' : 'ls-kpi-value-green'}`}
+            className={`ls-kpi-value ${report.metrics.tableRewrites > 0 ? 'ls-kpi-value-crimson' : unreadable ? '' : 'ls-kpi-value-green'}`}
           >
-            {report.metrics.tableRewrites}
+            {unreadable && report.metrics.tableRewrites === 0 ? "Can't tell" : report.metrics.tableRewrites}
           </span>
         </div>
         <div className="ls-kpi">
           <span className="ls-kpi-label">Rolling-Deploy Breaks</span>
           <span
-            className={`ls-kpi-value ${report.metrics.rollingDeployBreaks > 0 ? 'ls-kpi-value-crimson' : 'ls-kpi-value-green'}`}
+            className={`ls-kpi-value ${report.metrics.rollingDeployBreaks > 0 ? 'ls-kpi-value-crimson' : unreadable ? '' : 'ls-kpi-value-green'}`}
           >
-            {report.metrics.rollingDeployBreaks}
+            {unreadable && report.metrics.rollingDeployBreaks === 0 ? "Can't tell" : report.metrics.rollingDeployBreaks}
           </span>
         </div>
       </section>
@@ -673,7 +739,11 @@ export const App: React.FC = () => {
             </button>
           </div>
         </div>
-        <CascadeGraphSvg graph={report.cascadeGraph} mode={showingAfter ? 'after' : 'before'} />
+        <CascadeGraphSvg
+          graph={report.cascadeGraph}
+          mode={showingAfter ? 'after' : 'before'}
+          briefLock={briefLock}
+        />
       </section>
 
       {/* Tabbed Results Workspace */}
@@ -889,7 +959,10 @@ export const App: React.FC = () => {
                   aria-label="Migration SQL"
                   className={`ls-textarea ${dragActive ? 'ls-dropzone-active' : ''}`}
                   value={migrationSql}
-                  onChange={(e) => setMigrationSql(e.target.value)}
+                  onChange={(e) => {
+                    setMigrationSql(e.target.value);
+                    setSelectedSampleId(sourceOf(e.target.value, ticketSql));
+                  }}
                   spellCheck={false}
                 />
               </div>

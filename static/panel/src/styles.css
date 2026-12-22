@@ -150,7 +150,9 @@ body {
   color: var(--text-muted);
 }
 
+/* Always on its own row, so switching the graph to Phase 1 (longer labels) never moves the page */
 .ls-header-meta {
+  flex: 1 1 100%;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -433,6 +435,9 @@ body {
 }
 .ls-dot-blue {
   background: var(--accent-blue);
+}
+.ls-dot-neutral {
+  background: var(--text-muted);
 }
 
 .ls-node-inspector {

@@ -4,6 +4,8 @@ import type { CascadeGraph, CascadeNode, NodeTone } from '@locksmith/core';
 interface CascadeGraphSvgProps {
   graph: CascadeGraph;
   mode: 'before' | 'after';
+  /** Phase 1 is safe but still takes ACCESS EXCLUSIVE briefly for catalog-only changes */
+  briefLock?: boolean;
 }
 
 const TONE_PALETTE: Record<
@@ -34,7 +36,22 @@ const TONE_PALETTE: Record<
     badgeBg: 'var(--green-bg, #DCFFF1)',
     badgeText: 'var(--green-ink, #216E4E)',
   },
+  neutral: {
+    fill: 'var(--bg-subtle, #F7F8F9)',
+    stroke: 'var(--border-strong, #C1C7D0)',
+    badgeBg: 'var(--bg-muted, #F1F2F4)',
+    badgeText: 'var(--text-secondary, #44546F)',
+  },
 };
+
+/** Tables LockSmith found no lock on, either because there is none or because it can't tell. */
+const isQuiet = (node: CascadeNode) => node.role === 'SAFE' || node.role === 'UNKNOWN';
+
+const toneOf = (node: CascadeNode, mode: 'before' | 'after') =>
+  mode === 'before' ? node.beforeTone : node.afterTone;
+
+const lockOf = (node: CascadeNode, mode: 'before' | 'after') =>
+  toneOf(node, mode) === 'neutral' ? 'UNKNOWN' : mode === 'before' ? node.beforeLock : node.afterLock;
 
 interface PositionedNode {
   node: CascadeNode;
@@ -52,7 +69,7 @@ function shortLockLabel(lock: string): string {
   return lock;
 }
 
-export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode }) => {
+export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode, briefLock }) => {
   const [selectedTable, setSelectedTable] = useState<string | null>(null);
 
   const layout = useMemo(() => {
@@ -73,7 +90,7 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
     for (const edge of graph.edges) {
       if (directSet.has(edge.fromTable) && !directSet.has(edge.toTable)) {
         const parentNode = graph.nodes.find((n) => n.table === edge.toTable);
-        if (parentNode && parentNode.role === 'SAFE') {
+        if (parentNode && isQuiet(parentNode)) {
           upstreamSafeParents.add(parentNode.table);
         }
       }
@@ -85,7 +102,7 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
     const hop1 = graph.nodes.filter((n) => n.role === 'FK_CASCADE' && n.hopDistance === 1);
     const hop2Plus = graph.nodes.filter((n) => n.role === 'FK_CASCADE' && n.hopDistance >= 2);
     const otherSafe = graph.nodes.filter(
-      (n) => n.role === 'SAFE' && !upstreamSafeParents.has(n.table),
+      (n) => isQuiet(n) && !upstreamSafeParents.has(n.table),
     );
 
     if (upstream.length > 0) columns.push(upstream);
@@ -213,6 +230,12 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
           <span className="ls-dot ls-dot-green" />
           Online-Safe / CONCURRENTLY
         </span>
+        {graph.nodes.some((n) => toneOf(n, mode) === 'neutral') && (
+          <span className="ls-legend-item">
+            <span className="ls-dot ls-dot-neutral" />
+            Can't tell
+          </span>
+        )}
       </div>
 
       <svg
@@ -353,22 +376,24 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
 
         {/* Table Nodes */}
         {Array.from(layout.positions.values()).map(({ node, x, y, w, h }) => {
-          const tone = mode === 'before' ? node.beforeTone : node.afterTone;
-          const lockLabel = mode === 'before' ? node.beforeLock : node.afterLock;
+          const tone = toneOf(node, mode);
+          const lockLabel = lockOf(node, mode);
           const colors = TONE_PALETTE[tone];
           const isSelected = activeNode?.table === node.table;
           const roleCaption =
-            mode === 'after'
-              ? lockLabel === 'NONE'
-                ? 'Online (Unblocked)'
-                : 'Online Guarded'
-              : node.role === 'DIRECT_LOCK'
-                ? 'Direct Lock'
-                : node.role === 'FK_CASCADE'
-                  ? `FK Cascade (Hop ${node.hopDistance})`
-                  : layout.upstreamSafeParents.has(node.table)
-                    ? 'Upstream Parent'
-                    : 'No Blocking Lock';
+            tone === 'neutral'
+              ? "Can't tell"
+              : mode === 'after'
+                ? lockLabel === 'NONE'
+                  ? 'Online (Unblocked)'
+                  : 'Online Guarded'
+                : node.role === 'DIRECT_LOCK'
+                  ? 'Direct Lock'
+                  : node.role === 'FK_CASCADE'
+                    ? `FK Cascade (Hop ${node.hopDistance})`
+                    : layout.upstreamSafeParents.has(node.table)
+                      ? 'Upstream Parent'
+                      : 'No Blocking Lock';
 
           return (
             <g
@@ -435,18 +460,20 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode })
         <div className="ls-node-inspector" data-testid="graph-inspector">
           <div>
             <strong>{activeNode.table}</strong>:{' '}
-            {mode === 'before'
+            {mode === 'before' || activeNode.afterTone === 'neutral'
               ? activeNode.cascadeReason
               : activeNode.afterLock === 'NONE'
                 ? 'Zero lock cascade after Expand-Contract split.'
                 : activeNode.afterLock === 'SHARE UPDATE EXCLUSIVE'
-                  ? 'Reduced to SHARE UPDATE EXCLUSIVE (allows concurrent SELECT, INSERT, UPDATE, and DELETE).'
+                  ? briefLock
+                    ? 'Reads and writes keep running. ACCESS EXCLUSIVE steps are brief, with a 2 second lock timeout.'
+                    : 'Reduced to SHARE UPDATE EXCLUSIVE (allows concurrent SELECT, INSERT, UPDATE, and DELETE).'
                   : `Retains ${activeNode.afterLock} - manual DBA review or maintenance window required.`}
           </div>
           <span
-            className={`ls-pill ls-pill-${mode === 'before' ? activeNode.beforeTone : activeNode.afterTone}`}
+            className={`ls-pill ls-pill-${toneOf(activeNode, mode)}`}
           >
-            {mode === 'before' ? activeNode.beforeLock : activeNode.afterLock}
+            {lockOf(activeNode, mode)}
           </span>
         </div>
       )}

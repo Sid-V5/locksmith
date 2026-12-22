@@ -5,12 +5,15 @@ import {
   BUILTIN_SAMPLES,
   extractSqlFromText,
   extractTextFromAdf,
+  isLockSmithComment,
   renderAuditMarkdown,
   type AuditReport,
   type PgVersion,
 } from '@locksmith/core';
 
 const ISSUE_STATE_PROPERTY_KEY = 'locksmith-a2a-state';
+// Checks run by hand in the panel. Kept apart, so trying a sample never replaces the agent's result.
+const PANEL_STATE_PROPERTY_KEY = 'locksmith-panel-state';
 const MAX_PROPERTY_BYTES = 30_000;
 const MAX_SQL_FILE_BYTES = 256 * 1024;
 
@@ -134,28 +137,92 @@ function rehydrateStoredReport(state: PanelStoredState): PanelStoredState {
   return sanitized;
 }
 
-async function saveIssueProperty(issueKey: string, state: PanelStoredState): Promise<boolean> {
+async function writeProperty(issueKey: string, propertyKey: string, value: unknown): Promise<boolean> {
   const res = await api.asUser().requestJira(
-    route`/rest/api/3/issue/${issueKey}/properties/${ISSUE_STATE_PROPERTY_KEY}`,
+    route`/rest/api/3/issue/${issueKey}/properties/${propertyKey}`,
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(trimStateForProperty(state)),
+      body: JSON.stringify(value),
     },
   );
   return Boolean(res?.ok);
 }
 
-async function loadIssueProperty(issueKey: string): Promise<PanelStoredState | null> {
+async function savePanelState(issueKey: string, state: PanelStoredState): Promise<boolean> {
+  return writeProperty(issueKey, PANEL_STATE_PROPERTY_KEY, trimStateForProperty(state)).catch(
+    () => false,
+  );
+}
+
+async function readProperty(
+  issueKey: string,
+  propertyKey: string,
+): Promise<Record<string, unknown> | null> {
   const res = await api.asUser().requestJira(
-    route`/rest/api/3/issue/${issueKey}/properties/${ISSUE_STATE_PROPERTY_KEY}`,
+    route`/rest/api/3/issue/${issueKey}/properties/${propertyKey}`,
     { method: 'GET', headers: { Accept: 'application/json' } },
   );
-  if (!res.ok) return null;
-  const data = asRecord(await res.json());
-  const val = asRecord(data.value);
-  if (typeof val.issueKey !== 'string' && typeof val.taskId !== 'string') return null;
-  return rehydrateStoredReport(val as unknown as PanelStoredState);
+  if (!res?.ok) return null;
+  const val = asRecord(asRecord(await res.json()).value);
+  return typeof val.issueKey === 'string' || typeof val.taskId === 'string' ? val : null;
+}
+
+/** The agent's result and the last check run by hand in the panel. */
+async function loadStates(
+  issueKey: string,
+): Promise<{ agent: PanelStoredState | null; panel: PanelStoredState | null }> {
+  const [agent, panel] = await Promise.all(
+    [ISSUE_STATE_PROPERTY_KEY, PANEL_STATE_PROPERTY_KEY].map(async (key) => {
+      const val = await readProperty(issueKey, key).catch(() => null);
+      return val ? rehydrateStoredReport(val as unknown as PanelStoredState) : null;
+    }),
+  );
+  return { agent, panel };
+}
+
+/** True when this is the check the agent made: same SQL, same schema, same PostgreSQL version. */
+function isAgentCheck(
+  agent: PanelStoredState | null,
+  check: { migrationSql: string; schemaSql?: string; pgVersion?: PgVersion },
+): boolean {
+  return (
+    agent !== null &&
+    !String(agent.taskId ?? '').startsWith('panel-') &&
+    Boolean(agent.migrationSql?.trim()) &&
+    agent.migrationSql.trim() === check.migrationSql.trim() &&
+    (agent.schemaSql ?? '').trim() === (check.schemaSql ?? '').trim() &&
+    normalizePgVersion(agent.pgVersion) === normalizePgVersion(check.pgVersion)
+  );
+}
+
+/** Sub-tasks this SQL already has, whether the agent or the panel created them. */
+function subtasksForSql(
+  states: { agent: PanelStoredState | null; panel: PanelStoredState | null },
+  migrationSql: string,
+): CreatedSubtaskRef[] {
+  const byKey = new Map<string, CreatedSubtaskRef>();
+  for (const state of [states.agent, states.panel]) {
+    if (!state?.migrationSql?.trim() || state.migrationSql.trim() !== migrationSql.trim()) continue;
+    for (const subtask of state.createdSubtasks) byKey.set(subtask.key, subtask);
+  }
+  return [...byKey.values()];
+}
+
+/** Leaves out sub-tasks that have been deleted since. */
+async function keepExistingSubtasks(subtasks: CreatedSubtaskRef[]): Promise<CreatedSubtaskRef[]> {
+  const checked = await Promise.all(
+    subtasks.map(async (subtask) => {
+      const res = await api
+        .asUser()
+        .requestJira(route`/rest/api/3/issue/${subtask.key}?fields=parent`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        });
+      return res?.status === 404 ? null : subtask;
+    }),
+  );
+  return checked.filter((s): s is CreatedSubtaskRef => s !== null);
 }
 
 async function readIssueSqlAttachments(issueKey: string): Promise<{
@@ -194,8 +261,9 @@ async function readIssueSqlAttachments(issueKey: string): Promise<{
     ? (asRecord(fields.comment).comments as unknown[])
     : [];
   const commentsText = commentsArr
-    .slice(-5)
     .map((c) => extractTextFromAdf(asRecord(c).body))
+    .filter((text) => text && !isLockSmithComment(text))
+    .slice(-5)
     .join('\n\n');
 
   const attachments = Array.isArray(fields.attachment) ? fields.attachment : [];
@@ -228,12 +296,12 @@ async function readIssueSqlAttachments(issueKey: string): Promise<{
   for (const att of sqlAtts) {
     const id = typeof att.id === 'string' ? att.id : '';
     const filename = String(att.filename);
-    if (!id) continue;
-    const contentRes = await api.asUser().requestJira(
-      route`/rest/api/3/attachment/content/${id}`,
-      { method: 'GET' },
-    );
-    if (contentRes.ok) {
+    const contentRes = id
+      ? await api.asUser().requestJira(route`/rest/api/3/attachment/content/${id}`, { method: 'GET' })
+      : null;
+    if (!contentRes?.ok) {
+      skippedAttachments.push(`${filename} (could not be read)`);
+    } else {
       const sqlBody = await contentRes.text();
       if (Buffer.byteLength(sqlBody, 'utf8') > MAX_SQL_FILE_BYTES) {
         skippedAttachments.push(`${filename} (>256KB limit)`);
@@ -364,17 +432,28 @@ resolver.define('getPanelContext', async ({ context }: ForgeResolverRequest) => 
   const issueKey = String(context.extension?.issue?.key ?? '');
   const projectKey = String(context.extension?.project?.key ?? (issueKey.split('-')[0] || 'PROJ'));
 
-  const [savedState, issueSql] = issueKey
+  const [states, issueSql] = issueKey
     ? await Promise.all([
-        loadIssueProperty(issueKey).catch(() => null),
+        loadStates(issueKey),
         readIssueSqlAttachments(issueKey).catch(() => null),
       ])
-    : [null, null];
+    : [{ agent: null, panel: null }, null];
+
+  // Show the newest result. If the panel only repeated the agent's check, show the agent's.
+  const { agent, panel } = states;
+  const showPanel =
+    panel?.report !== undefined &&
+    !isAgentCheck(agent, panel) &&
+    (!agent?.report || String(panel.updatedAt) > String(agent.updatedAt));
+  const shown = showPanel ? panel : (agent ?? panel);
 
   return {
     issueKey,
     projectKey: issueSql?.projectKey || projectKey,
-    savedState,
+    savedState: shown?.report
+      ? { ...shown, createdSubtasks: subtasksForSql(states, shown.migrationSql) }
+      : shown,
+    synced: shown?.report !== undefined && isAgentCheck(agent, shown),
     detectedSql: issueSql
       ? {
           migrationSql: issueSql.migrationSql,
@@ -405,12 +484,11 @@ resolver.define('runAudit', async ({ payload, context }: ForgeResolverRequest) =
 
   const report = analyzeMigration(migrationSql, { pgVersion, schemaSql, sourceName });
 
-  const existing = issueKey ? await loadIssueProperty(issueKey).catch(() => null) : null;
-  const sameMigration = existing?.migrationSql?.trim() === migrationSql.trim();
+  const states = issueKey ? await loadStates(issueKey) : { agent: null, panel: null };
   const stored: PanelStoredState = {
     version: 1,
-    taskId: existing?.taskId || `panel-${Date.now()}`,
-    contextId: existing?.contextId || `panel-ctx-${issueKey || 'local'}`,
+    taskId: `panel-${Date.now()}`,
+    contextId: `panel-ctx-${issueKey || 'local'}`,
     tenantId: String(context.cloudId ?? 'local'),
     issueKey,
     projectKey,
@@ -420,15 +498,20 @@ resolver.define('runAudit', async ({ payload, context }: ForgeResolverRequest) =
     migrationSql,
     schemaSql,
     report,
-    createdSubtasks: sameMigration ? (existing?.createdSubtasks ?? []) : [],
+    createdSubtasks: subtasksForSql(states, migrationSql),
     updatedAt: new Date().toISOString(),
   };
 
   if (issueKey) {
-    await saveIssueProperty(issueKey, stored).catch(() => false);
+    await savePanelState(issueKey, stored);
   }
 
-  return { ok: true, report, savedState: stored };
+  return {
+    ok: true,
+    report,
+    savedState: stored,
+    synced: isAgentCheck(states.agent, { migrationSql, schemaSql, pgVersion }),
+  };
 });
 
 resolver.define('createExpandContractSubtasks', async ({ payload, context }: ForgeResolverRequest) => {
@@ -455,21 +538,11 @@ resolver.define('createExpandContractSubtasks', async ({ payload, context }: For
   }
 
   // Per-phase idempotency guard: reuse already created phases for the same SQL
-  const existingBefore = await loadIssueProperty(issueKey).catch(() => null);
-  const existingForSameSql: CreatedSubtaskRef[] =
-    existingBefore &&
-    existingBefore.migrationSql.trim() === migrationSql.trim() &&
-    Array.isArray(existingBefore.createdSubtasks)
-      ? existingBefore.createdSubtasks
-      : [];
+  const states = await loadStates(issueKey);
+  const existingForSameSql = await keepExistingSubtasks(subtasksForSql(states, migrationSql));
 
   if (existingForSameSql.length >= report.plan.phases.length) {
-    return {
-      ok: true,
-      alreadyExisted: true,
-      createdSubtasks: existingForSameSql,
-      savedState: existingBefore,
-    };
+    return { ok: true, alreadyExisted: true, createdSubtasks: existingForSameSql };
   }
 
   // Discover sub-task issue type dynamically
@@ -560,11 +633,10 @@ resolver.define('createExpandContractSubtasks', async ({ payload, context }: For
     failedPhases.push(phase.phaseNumber);
   }
 
-  const existing = await loadIssueProperty(issueKey).catch(() => null);
   const stored: PanelStoredState = {
     version: 1,
-    taskId: existing?.taskId || `panel-${Date.now()}`,
-    contextId: existing?.contextId || `panel-ctx-${issueKey}`,
+    taskId: `panel-${Date.now()}`,
+    contextId: `panel-ctx-${issueKey}`,
     tenantId: String(context.cloudId ?? 'local'),
     issueKey,
     projectKey,
@@ -578,7 +650,7 @@ resolver.define('createExpandContractSubtasks', async ({ payload, context }: For
     createdSubtasks,
     updatedAt: new Date().toISOString(),
   };
-  await saveIssueProperty(issueKey, stored).catch(() => false);
+  await savePanelState(issueKey, stored);
 
   if (failedPhases.length > 0) {
     return {
@@ -647,11 +719,11 @@ resolver.define('applyDecisionAction', async ({ payload, context }: ForgeResolve
     };
   }
 
-  const existing = await loadIssueProperty(issueKey).catch(() => null);
+  const states = await loadStates(issueKey);
   const stored: PanelStoredState = {
     version: 1,
-    taskId: existing?.taskId || `panel-${Date.now()}`,
-    contextId: existing?.contextId || `panel-ctx-${issueKey}`,
+    taskId: `panel-${Date.now()}`,
+    contextId: `panel-ctx-${issueKey}`,
     tenantId: String(context.cloudId ?? 'local'),
     issueKey,
     projectKey,
@@ -662,11 +734,11 @@ resolver.define('applyDecisionAction', async ({ payload, context }: ForgeResolve
     migrationSql,
     schemaSql,
     report,
-    createdSubtasks: existing?.createdSubtasks ?? [],
+    createdSubtasks: subtasksForSql(states, migrationSql),
     waiverActor: decision === 'C' ? actor : undefined,
     updatedAt: new Date().toISOString(),
   };
-  await saveIssueProperty(issueKey, stored).catch(() => false);
+  await savePanelState(issueKey, stored);
 
   return { ok: true, decision, savedState: stored };
 });
