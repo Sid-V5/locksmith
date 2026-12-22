@@ -468,7 +468,9 @@ export const CascadeGraphSvg: React.FC<CascadeGraphSvgProps> = ({ graph, mode, b
                   ? briefLock
                     ? 'Reads and writes keep running. ACCESS EXCLUSIVE steps are brief, with a 2 second lock timeout.'
                     : 'Reduced to SHARE UPDATE EXCLUSIVE (allows concurrent SELECT, INSERT, UPDATE, and DELETE).'
-                  : `Retains ${activeNode.afterLock} - manual DBA review or maintenance window required.`}
+                  : activeNode.afterTone === 'green'
+                    ? `Still takes ${activeNode.afterLock}, but only for a moment, and it gives up if it can't get the lock within 2 seconds.`
+                    : `Retains ${activeNode.afterLock} - manual DBA review or maintenance window required.`}
           </div>
           <span
             className={`ls-pill ls-pill-${toneOf(activeNode, mode)}`}

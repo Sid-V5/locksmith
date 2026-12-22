@@ -496,4 +496,44 @@ describe('PostgreSQL 14-17 Adversarial Regression Suite', () => {
     expect(md).not.toContain('&amp;');
     expect(md).toContain('DDL Lock and Rolling-Deploy Findings');
   });
+
+  describe('short locks with no time limit', () => {
+    const SHOP = `CREATE TABLE orders (id BIGINT PRIMARY KEY);
+      CREATE TABLE invoices (id BIGINT PRIMARY KEY, order_id BIGINT NOT NULL REFERENCES orders(id));
+      CREATE TABLE refunds (id BIGINT PRIMARY KEY, order_id BIGINT NOT NULL);`;
+    const tables = (sql: string) => {
+      const { nodes } = analyzeMigration(sql, { schemaSql: SHOP }).cascadeGraph;
+      return Object.fromEntries(nodes.map((n) => [n.table, n]));
+    };
+
+    it('shows the table that has to wait, and the tables linked to it', () => {
+      const addColumn = 'ALTER TABLE orders ADD COLUMN gift_note TEXT;';
+      const { orders, invoices, refunds } = tables(addColumn);
+      expect(orders).toMatchObject({
+        role: 'DIRECT_LOCK',
+        beforeLock: 'ACCESS EXCLUSIVE',
+        afterLock: 'ACCESS EXCLUSIVE',
+        afterTone: 'green',
+      });
+      expect(orders.cascadeReason).toContain('reads and writes on this table wait too');
+      expect(invoices.role).toBe('FK_CASCADE');
+      expect(refunds.role).toBe('SAFE');
+
+      // with a time limit it gives up instead of holding everyone up
+      expect(tables(`SET lock_timeout = '2s';\n${addColumn}`).orders.role).toBe('SAFE');
+    });
+
+    it('shows both sides of a new foreign key, which only holds up writes', () => {
+      const { orders, invoices, refunds } = tables(
+        `ALTER TABLE refunds ADD CONSTRAINT refunds_order_fk
+           FOREIGN KEY (order_id) REFERENCES orders (id) NOT VALID;`,
+      );
+      for (const side of [refunds, orders]) {
+        expect(side).toMatchObject({ role: 'DIRECT_LOCK', beforeLock: 'SHARE ROW EXCLUSIVE' });
+        expect(side.cascadeReason).toContain(', writes on this table wait too');
+      }
+      // adding an invoice takes ROW SHARE on orders, which this lock doesn't stop
+      expect(invoices.role).toBe('SAFE');
+    });
+  });
 });

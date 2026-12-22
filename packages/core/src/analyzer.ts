@@ -1,4 +1,4 @@
-import { buildCascadeGraph } from './cascade.js';
+import { buildCascadeGraph, type TableLock } from './cascade.js';
 import { synthesizeExpandContractPlan } from './rewriter.js';
 import {
   addForeignKey,
@@ -393,6 +393,16 @@ export function analyzeMigration(
   let highestLock: LockLevel = 'NONE';
   let sawHighRiskLockWithoutTimeout = false;
   let firstUnprotectedLockLine = 1;
+  const unguardedLocks: TableLock[] = [];
+
+  /** For a statement that is safe by itself, but blocks its tables until it gets the lock. */
+  const noteShortLock = (lock: LockLevel, line: number, ...tables: string[]) => {
+    highestLock = higherLock(highestLock, lock);
+    if (isLockTimeoutActive()) return;
+    if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = line;
+    sawHighRiskLockWithoutTimeout = true;
+    for (const table of tables) unguardedLocks.push({ table, lock });
+  };
 
   const pushFinding = (finding: Omit<Finding, 'id' | 'blockedOperations'>) => {
     highestLock = higherLock(highestLock, finding.lockLevel);
@@ -1336,11 +1346,7 @@ export function analyzeMigration(
         if (a0 === 'RENAME') {
           if (a1 === 'CONSTRAINT') {
             // ALTER TABLE ... RENAME CONSTRAINT old TO new is metadata-only and does not break queries
-            highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
-            if (!isLockTimeoutActive()) {
-              if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
-              sawHighRiskLockWithoutTimeout = true;
-            }
+            noteShortLock('ACCESS EXCLUSIVE', stmt.lineStart, tableName);
             passthroughDdl.push({
               sql: `${actionSql};`,
               runInTransaction: true,
@@ -1612,11 +1618,7 @@ export function analyzeMigration(
             (r0 === 'SET' && r1 === 'DEFAULT') ||
             (r0 === 'DROP' && r1 === 'NOT' && r2 === 'NULL')
           ) {
-            highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
-            if (!isLockTimeoutActive()) {
-              if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
-              sawHighRiskLockWithoutTimeout = true;
-            }
+            noteShortLock('ACCESS EXCLUSIVE', stmt.lineStart, tableName);
             passthroughDdl.push({
               sql: `${actionSql};`,
               runInTransaction: true,
@@ -1716,11 +1718,7 @@ export function analyzeMigration(
                 pgVersionNotes: `PostgreSQL ${pgVersion} ${isPartitionedRef ? 'rejects NOT VALID foreign keys on partitioned tables (SQLSTATE 42809).' : 'acquires SHARE ROW EXCLUSIVE on both referencing and referenced tables during ADD FOREIGN KEY, and drops validation to SHARE UPDATE EXCLUSIVE when split via NOT VALID + VALIDATE CONSTRAINT.'}`,
               });
             } else {
-              highestLock = higherLock(highestLock, 'SHARE ROW EXCLUSIVE');
-              if (!isLockTimeoutActive()) {
-                if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
-                sawHighRiskLockWithoutTimeout = true;
-              }
+              noteShortLock('SHARE ROW EXCLUSIVE', stmt.lineStart, tableName, targetTable);
               passthroughDdl.push({
                 sql: `${actionSql};`,
                 runInTransaction: true,
@@ -1780,11 +1778,7 @@ export function analyzeMigration(
                 pgVersionNotes: `PostgreSQL ${pgVersion} validates NOT VALID CHECK constraints with SHARE UPDATE EXCLUSIVE.`,
               });
             } else {
-              highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
-              if (!isLockTimeoutActive()) {
-                if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
-                sawHighRiskLockWithoutTimeout = true;
-              }
+              noteShortLock('ACCESS EXCLUSIVE', stmt.lineStart, tableName);
               passthroughDdl.push({
                 sql: `${actionSql};`,
                 runInTransaction: true,
@@ -1839,11 +1833,7 @@ export function analyzeMigration(
                 pgVersionNotes: `PostgreSQL ${pgVersion} supports attaching a concurrently built unique index via USING INDEX in milliseconds.`,
               });
             } else {
-              highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
-              if (!isLockTimeoutActive()) {
-                if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
-                sawHighRiskLockWithoutTimeout = true;
-              }
+              noteShortLock('ACCESS EXCLUSIVE', stmt.lineStart, tableName);
               passthroughDdl.push({
                 sql: `${actionSql};`,
                 runInTransaction: true,
@@ -2110,11 +2100,7 @@ export function analyzeMigration(
               emittedColumnFinding = true;
             } else {
               // Fast PG 11+ metadata-only ADD COLUMN (safe): preserve in passthroughDdl!
-              highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
-              if (!isLockTimeoutActive()) {
-                if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
-                sawHighRiskLockWithoutTimeout = true;
-              }
+              noteShortLock('ACCESS EXCLUSIVE', stmt.lineStart, tableName);
               if (!hasUnique && !hasPrimaryKey && refIdx === -1) {
                 passthroughDdl.push({
                   sql: `${actionSql};`,
@@ -2344,11 +2330,7 @@ export function analyzeMigration(
           if (droppedName) {
             dropCheckConstraintFromTable(tableMeta, droppedName);
           }
-          highestLock = higherLock(highestLock, 'ACCESS EXCLUSIVE');
-          if (!isLockTimeoutActive()) {
-            if (!sawHighRiskLockWithoutTimeout) firstUnprotectedLockLine = stmt.lineStart;
-            sawHighRiskLockWithoutTimeout = true;
-          }
+          noteShortLock('ACCESS EXCLUSIVE', stmt.lineStart, tableName);
           passthroughDdl.push({
             sql: `${actionSql};`,
             runInTransaction: true,
@@ -2652,7 +2634,7 @@ export function analyzeMigration(
     });
   }
 
-  const cascadeGraph = buildCascadeGraph(catalog, findings);
+  const cascadeGraph = buildCascadeGraph(catalog, findings, unguardedLocks);
 
   const criticalCount = findings.filter((f) => f.severity === 'CRITICAL').length;
   const highCount = findings.filter((f) => f.severity === 'HIGH').length;

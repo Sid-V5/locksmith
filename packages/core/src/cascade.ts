@@ -10,6 +10,19 @@ import {
   type SchemaCatalog,
 } from './types.js';
 
+export interface TableLock {
+  table: string;
+  lock: LockLevel;
+}
+
+interface DirectLock {
+  lock: LockLevel;
+  findingIds: string[];
+  rewritable: boolean;
+  /** Held only for a moment. The risk is how long it waits to get the lock. */
+  short: boolean;
+}
+
 function maxLock(a: LockLevel, b: LockLevel): LockLevel {
   return LOCK_RANK[a] >= LOCK_RANK[b] ? a : b;
 }
@@ -38,6 +51,10 @@ export function hidesTables(findings: Finding[]): boolean {
   return hasUnreadableSql(findings) || findings.some(locksUnnamedTable);
 }
 
+/** True when tables linked to this one by a foreign key have to wait too. */
+const stopsLinkedTables = (d: DirectLock): boolean =>
+  LOCK_RANK[d.lock] >= LOCK_RANK[d.short ? 'EXCLUSIVE' : 'SHARE ROW EXCLUSIVE'];
+
 /**
  * Builds the Foreign-Key Lock Cascade Graph showing direct lock holders
  * (crimson/amber) and downstream tables whose FK key-share validation (ROW SHARE)
@@ -47,27 +64,27 @@ export function hidesTables(findings: Finding[]): boolean {
 export function buildCascadeGraph(
   catalog: SchemaCatalog,
   findings: Finding[],
+  unguardedLocks: TableLock[] = [],
 ): CascadeGraph {
-  const directLocks = new Map<
-    string,
-    { lock: LockLevel; findingIds: string[]; rewritable: boolean }
-  >();
+  const directLocks = new Map<string, DirectLock>();
 
   const recordDirect = (
     table: string,
     lock: LockLevel,
     findingId: string,
     rewritable: boolean,
+    short = false,
   ) => {
     const existing = directLocks.get(table);
     if (!existing) {
-      directLocks.set(table, { lock, findingIds: [findingId], rewritable });
+      directLocks.set(table, { lock, findingIds: [findingId], rewritable, short });
     } else {
       existing.lock = maxLock(existing.lock, lock);
       if (!existing.findingIds.includes(findingId)) {
         existing.findingIds.push(findingId);
       }
       existing.rewritable = existing.rewritable && rewritable;
+      existing.short = existing.short && short;
     }
   };
 
@@ -87,6 +104,14 @@ export function buildCascadeGraph(
         f.id,
         f.autoRewritable && !f.requiresManualDbaReview,
       );
+    }
+  }
+
+  // Short locks have no finding of their own. They belong to the one about the missing time limit.
+  const noTimeLimit = findings.find((f) => f.ruleCode === 'PG_MISSING_LOCK_TIMEOUT');
+  if (noTimeLimit) {
+    for (const { table, lock } of unguardedLocks) {
+      recordDirect(table, lock, noTimeLimit.id, true, true);
     }
   }
 
@@ -114,7 +139,7 @@ export function buildCascadeGraph(
   const queue: { table: string; hop: number; rootLock: LockLevel }[] = [];
 
   for (const [table, info] of directLocks.entries()) {
-    if (LOCK_RANK[info.lock] >= LOCK_RANK['SHARE ROW EXCLUSIVE']) {
+    if (stopsLinkedTables(info)) {
       queue.push({ table, hop: 0, rootLock: info.lock });
     }
   }
@@ -159,10 +184,7 @@ export function buildCascadeGraph(
     const directChild = directLocks.get(fk.fromTable);
     const cascadesLock =
       cascadedEdgeIndexes.has(idx) ||
-      Boolean(
-        directParent &&
-          LOCK_RANK[directParent.lock] >= LOCK_RANK['SHARE ROW EXCLUSIVE'],
-      ) ||
+      Boolean(directParent && stopsLinkedTables(directParent)) ||
       Boolean(
         fk.source === 'migration' &&
           directChild &&
@@ -199,9 +221,9 @@ export function buildCascadeGraph(
       const colCount = Object.keys(getTable(catalog, table)?.columns ?? {}).length;
       const direct = directLocks.get(table);
       if (direct) {
-        const afterLock: LockLevel = direct.rewritable
-          ? 'SHARE UPDATE EXCLUSIVE'
-          : direct.lock;
+        // A time limit doesn't change which lock a short statement takes, only how long it can wait.
+        const afterLock: LockLevel =
+          direct.rewritable && !direct.short ? 'SHARE UPDATE EXCLUSIVE' : direct.lock;
         return {
           table,
           role: 'DIRECT_LOCK',
@@ -210,7 +232,9 @@ export function buildCascadeGraph(
           beforeTone: toneForLock(direct.lock, false),
           afterTone: direct.rewritable ? 'green' : toneForLock(afterLock, false),
           hopDistance: 0,
-          cascadeReason: `Directly locked by migration (${direct.lock}) via ${direct.findingIds.join(', ')}.`,
+          cascadeReason: direct.short
+            ? `Locked only for a moment (${direct.lock}), but nothing limits how long the migration waits for that lock. Until it gets it, ${LOCK_RANK[direct.lock] >= LOCK_RANK['ACCESS EXCLUSIVE'] ? 'reads and writes' : 'writes'} on this table wait too (${direct.findingIds.join(', ')}).`
+            : `Directly locked by migration (${direct.lock}) via ${direct.findingIds.join(', ')}.`,
           findingIds: direct.findingIds,
           columnCount: colCount,
         };
