@@ -5,6 +5,8 @@ export interface ActiveRequestScope {
   forge: VerifiedForgeContext;
   jsonRpcMethod?: string;
   issueKeyHint?: string;
+  /** The user answered a task that this server no longer has. */
+  taskWasLost?: boolean;
 }
 
 const requestScopeStorage = new AsyncLocalStorage<ActiveRequestScope>();

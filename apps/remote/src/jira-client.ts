@@ -3,14 +3,20 @@ import {
   extractSafeGithubRawSqlUrls,
   extractSqlFromText,
   extractTextFromAdf,
+  isLockSmithComment,
   type AuditReport,
+  type ExtractedSqlInput,
   type HumanDecision,
   type PgVersion,
 } from '@locksmith/core';
 import type { VerifiedForgeContext } from './fit-auth.js';
+import { detectPgVersion } from './invocation.js';
 
 export const ISSUE_STATE_PROPERTY_KEY = 'locksmith-a2a-state';
+/** Checks that someone ran by hand in the panel. Kept apart, so they never replace the agent's own. */
+export const PANEL_STATE_PROPERTY_KEY = 'locksmith-panel-state';
 const MAX_SQL_FILE_BYTES = 256 * 1024;
+const MAX_GITHUB_LINKS = 5;
 const MAX_PROPERTY_BYTES = 30_000;
 
 export interface CreatedSubtaskRef {
@@ -46,27 +52,39 @@ export interface PersistedIssueState {
   serializedTask?: Task;
 }
 
+/** What the user wrote, next to what is on the ticket. SQL in the message comes first. */
+export interface MessageSql {
+  text: string;
+  sql: ExtractedSqlInput;
+}
+
 export interface IssueSqlExtractionResult {
+  /** False when Jira would not show the ticket. */
+  found: boolean;
   issueKey: string;
   projectKey: string;
   summary: string;
   migrationSql: string;
   schemaSql?: string;
+  /** Set when the ticket itself names a version. */
+  pgVersion?: PgVersion;
   sourceName: string;
   attachmentsRead: string[];
   skippedAttachments: string[];
   githubUrlsFetched: string[];
   skippedGithubUrls: string[];
+  /** The message had links to SQL files, and none of them could be read. */
+  sentLinkFailed: boolean;
 }
 
 export interface JiraClient {
   canAccessIssue(issueKey: string): Promise<boolean>;
-  fetchIssueSqlContext(
-    issueKey: string,
-    extraMessageText?: string,
-  ): Promise<IssueSqlExtractionResult | null>;
+  fetchIssueSqlContext(issueKey: string, message: MessageSql): Promise<IssueSqlExtractionResult>;
+  /** Drops sub-tasks that were deleted or belong to another ticket. */
+  keepExistingSubtasks(issueKey: string, subtasks: CreatedSubtaskRef[]): Promise<CreatedSubtaskRef[]>;
   saveIssueState(issueKey: string, state: PersistedIssueState): Promise<boolean>;
   loadIssueState(issueKey: string): Promise<PersistedIssueState | null>;
+  loadPanelState(issueKey: string): Promise<PersistedIssueState | null>;
   findIssueKeyByTaskId(taskId: string): Promise<string | null>;
   createExpandContractSubtasks(
     issueKey: string,
@@ -260,6 +278,20 @@ export function createJiraClient(
     } catch {
       return null;
     }
+  };
+
+  const readState = async (
+    issueKey: string,
+    propertyKey: string,
+  ): Promise<PersistedIssueState | null> => {
+    // Enforce caller authorization: never bypass 403/404 user denial via systemToken
+    const res = await jiraRequest(
+      `/rest/api/3/issue/${encodeURIComponent(issueKey)}/properties/${propertyKey}`,
+      { method: 'GET' },
+    );
+    if (!res || !res.ok) return null;
+    const value = asRecord(asRecord(await res.json()).value);
+    return typeof value.taskId === 'string' ? (value as unknown as PersistedIssueState) : null;
   };
 
   const fetchSafeGithubSql = async (url: string): Promise<string | null> => {
@@ -471,14 +503,38 @@ export function createJiraClient(
       return Boolean(res?.ok);
     },
 
+    async keepExistingSubtasks(
+      issueKey: string,
+      subtasks: CreatedSubtaskRef[],
+    ): Promise<CreatedSubtaskRef[]> {
+      const checked = await Promise.all(
+        subtasks
+          .filter((s) => typeof s?.key === 'string' && /^[A-Z][A-Z0-9_]*-\d+$/.test(s.key))
+          .map(async (s) => {
+            const res = await jiraRequest(
+              `/rest/api/3/issue/${encodeURIComponent(s.key)}?fields=parent,labels`,
+              { method: 'GET' },
+            );
+            if (!res) return s;
+            if (!res.ok) return res.status === 404 ? null : s;
+            const fields = asRecord(asRecord(await res.json()).fields);
+            const labels = Array.isArray(fields.labels) ? fields.labels : [];
+            return asRecord(fields.parent).key === issueKey || labels.includes('locksmith') ? s : null;
+          }),
+      );
+      return checked.filter((s): s is CreatedSubtaskRef => s !== null);
+    },
+
     async fetchIssueSqlContext(
       issueKey: string,
-      extraMessageText = '',
-    ): Promise<IssueSqlExtractionResult | null> {
-      const res = await jiraRequest(
-        `/rest/api/3/issue/${encodeURIComponent(issueKey)}?fields=summary,description,attachment,comment,project,issuetype,labels`,
-        { method: 'GET' },
-      );
+      message: MessageSql,
+    ): Promise<IssueSqlExtractionResult> {
+      const res = issueKey
+        ? await jiraRequest(
+            `/rest/api/3/issue/${encodeURIComponent(issueKey)}?fields=summary,description,attachment,comment,project,issuetype,labels`,
+            { method: 'GET' },
+          )
+        : null;
 
       let resolvedIssueKey = issueKey;
       let summary = '';
@@ -511,9 +567,9 @@ export function createJiraClient(
         const commentObj = asRecord(fields.comment);
         const comments = Array.isArray(commentObj.comments) ? commentObj.comments : [];
         commentText = comments
-          .slice(-5)
           .map((c) => extractTextFromAdf(asRecord(c).body))
-          .filter(Boolean)
+          .filter((text) => text && !isLockSmithComment(text))
+          .slice(-5)
           .join('\n\n');
 
         const attachments = Array.isArray(fields.attachment) ? fields.attachment : [];
@@ -540,12 +596,15 @@ export function createJiraClient(
         for (const att of eligibleSqlAttachments) {
           const attId = typeof att.id === 'string' ? att.id : '';
           const filename = String(att.filename);
-          if (!attId) continue;
-          const attRes = await jiraRequest(
-            `/rest/api/3/attachment/content/${encodeURIComponent(attId)}`,
-            { method: 'GET', headers: { Accept: '*/*' } },
-          );
-          if (attRes && attRes.ok) {
+          const attRes = attId
+            ? await jiraRequest(`/rest/api/3/attachment/content/${encodeURIComponent(attId)}`, {
+                method: 'GET',
+                headers: { Accept: '*/*' },
+              })
+            : null;
+          if (!attRes?.ok) {
+            skippedAttachments.push(`${filename} (could not be read)`);
+          } else {
             const sqlBody = await readResponseWithByteCap(attRes, MAX_SQL_FILE_BYTES);
             if (sqlBody === null) {
               skippedAttachments.push(`${filename} (>256KB limit)`);
@@ -562,55 +621,80 @@ export function createJiraClient(
             }
           }
         }
-      } else if (!extraMessageText) {
-        return null;
       }
 
-      const fromMessage = extractSqlFromText(extraMessageText);
+      const fromMessage = message.sql;
       const fromIssueBody = extractSqlFromText(`${descriptionText}\n\n${commentText}`);
 
       let migrationSql =
-        attachmentMigrationSql ||
         fromMessage.migrationSql ||
+        attachmentMigrationSql ||
         fromIssueBody.migrationSql ||
         '';
       let schemaSql =
-        attachmentSchemaSql ||
         fromMessage.schemaSql ||
+        attachmentSchemaSql ||
         fromIssueBody.schemaSql ||
         undefined;
-      let sourceName =
-        attachmentMigrationName ||
-        (fromMessage.migrationSql ? 'jira-message.sql' : `${resolvedIssueKey}-description.sql`);
+      let sourceName = fromMessage.migrationSql
+        ? 'jira-message.sql'
+        : attachmentMigrationName || `${resolvedIssueKey}-description.sql`;
 
-      const candidateUrls = Array.from(
-        new Set([
-          ...extractSafeGithubRawSqlUrls(extraMessageText),
-          ...extractSafeGithubRawSqlUrls(descriptionText),
-          ...extractSafeGithubRawSqlUrls(commentText),
+      // Links the user has just sent replace the ticket's SQL. Links on the ticket itself are only
+      // needed when it has no SQL of its own.
+      const sentUrls = message.sql.githubRawUrls;
+      const isSchemaFile = (name: string) => /schema/i.test(name);
+      const links = [
+        ...new Set([
+          ...sentUrls,
+          ...extractSafeGithubRawSqlUrls(`${message.text}\n${descriptionText}\n${commentText}`),
         ]),
-      ).slice(0, 3);
+      ]
+        .map((url) => ({
+          url,
+          sent: sentUrls.includes(url),
+          name: url.split('/').pop()?.split('?')[0] || 'github.sql',
+        }))
+        .filter((link) => link.sent || !(isSchemaFile(link.name) ? schemaSql : migrationSql));
+      skippedGithubUrls.push(
+        ...links.slice(MAX_GITHUB_LINKS).map((l) => `${l.url} (exceeds ${MAX_GITHUB_LINKS}-link limit)`),
+      );
 
-      for (const ghUrl of candidateUrls) {
-        const fetched = await fetchSafeGithubSql(ghUrl);
-        if (!fetched) {
-          skippedGithubUrls.push(ghUrl);
-          continue;
+      const files: { name: string; sent: boolean; sql: string }[] = [];
+      const wanted = links.slice(0, MAX_GITHUB_LINKS);
+      const contents = await Promise.all(wanted.map((link) => fetchSafeGithubSql(link.url)));
+      wanted.forEach(({ url, name, sent }, i) => {
+        const sql = contents[i];
+        if (sql) {
+          githubUrlsFetched.push(url);
+          files.push({ name, sent, sql });
+        } else {
+          skippedGithubUrls.push(`${url} (could not be read)`);
         }
-        githubUrlsFetched.push(ghUrl);
-        const urlFilename = ghUrl.split('/').pop()?.split('?')[0] || 'github.sql';
-        if (/schema/i.test(urlFilename) && !schemaSql) {
-          schemaSql = fetched;
-        } else if (!migrationSql) {
-          migrationSql = fetched;
-          sourceName = urlFilename;
-        }
+      });
+      const used = files.some((file) => file.sent) ? files.filter((file) => file.sent) : files;
+      const migrations = used.filter((file) => !isSchemaFile(file.name));
+      const schemas = used.filter((file) => isSchemaFile(file.name));
+      if (migrations.length > 0 && !fromMessage.migrationSql) {
+        sourceName = migrations[0].name;
+        migrationSql = migrations
+          .map((file, i) => (i === 0 ? file.sql : `-- ${file.name}\n${file.sql}`))
+          .join('\n\n');
       }
+      if (schemas.length > 0 && !fromMessage.schemaSql) {
+        schemaSql = schemas.map((file) => file.sql).join('\n\n');
+      }
+      // A link that can't be read must not end in a report about some other SQL.
+      const sentLinkFailed =
+        sentUrls.length > 0 && !fromMessage.migrationSql && !files.some((file) => file.sent);
+      if (sentLinkFailed) migrationSql = '';
 
       return {
+        found: Boolean(res?.ok),
         issueKey: resolvedIssueKey,
         projectKey:
           projectKey || (resolvedIssueKey.includes('-') ? resolvedIssueKey.split('-')[0] : ''),
+        pgVersion: detectPgVersion(`${summary}\n${descriptionText}`),
         summary,
         migrationSql: migrationSql.trim(),
         schemaSql: schemaSql?.trim() || undefined,
@@ -619,6 +703,7 @@ export function createJiraClient(
         skippedAttachments,
         githubUrlsFetched,
         skippedGithubUrls,
+        sentLinkFailed,
       };
     },
 
@@ -635,18 +720,8 @@ export function createJiraClient(
       return Boolean(res?.ok);
     },
 
-    async loadIssueState(issueKey: string): Promise<PersistedIssueState | null> {
-      // Enforce caller authorization: never bypass 403/404 user denial via systemToken
-      const res = await jiraRequest(
-        `/rest/api/3/issue/${encodeURIComponent(issueKey)}/properties/${ISSUE_STATE_PROPERTY_KEY}`,
-        { method: 'GET' },
-      );
-      if (!res || !res.ok) return null;
-      const body = asRecord(await res.json());
-      const value = asRecord(body.value);
-      if (typeof value.taskId !== 'string') return null;
-      return value as unknown as PersistedIssueState;
-    },
+    loadIssueState: (issueKey) => readState(issueKey, ISSUE_STATE_PROPERTY_KEY),
+    loadPanelState: (issueKey) => readState(issueKey, PANEL_STATE_PROPERTY_KEY),
 
     async findIssueKeyByTaskId(taskId: string): Promise<string | null> {
       if (!/^[a-zA-Z0-9_-]{4,128}$/.test(taskId)) return null;

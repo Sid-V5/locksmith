@@ -9,7 +9,7 @@ import {
 import { agentCardHandler, jsonRpcHandler } from '@a2a-js/sdk/server/express';
 import express, { type Express, type Request, type Response } from 'express';
 import type { JWTVerifyGetKey } from 'jose';
-import { extractJiraInvocation, LockSmithExecutor } from './executor.js';
+import { LockSmithExecutor } from './executor.js';
 import {
   ATLASSIAN_FORGE_JWKS_URL,
   createFitAuthMiddleware,
@@ -17,7 +17,8 @@ import {
   type FitAuthenticatedRequest,
   type VerifiedForgeContext,
 } from './fit-auth.js';
-import { runWithRequestScope } from './request-context.js';
+import { contextIdForIssue, extractJiraInvocation, issueIdFromContext } from './invocation.js';
+import { runWithRequestScope, type ActiveRequestScope } from './request-context.js';
 import { LockSmithTaskStore } from './task-store.js';
 
 export interface CreateLockSmithAppOptions {
@@ -203,7 +204,7 @@ export function createLockSmithApp(options: CreateLockSmithAppOptions = {}): Exp
       }
       next(error);
     },
-    (req: Request, res: Response, next: express.NextFunction) => {
+    async (req: Request, res: Response, next: express.NextFunction) => {
       const forge = (req as FitAuthenticatedRequest).forgeContext;
       if (!forge) {
         res.status(401).json({ error: 'missing_forge_context' });
@@ -213,14 +214,32 @@ export function createLockSmithApp(options: CreateLockSmithAppOptions = {}): Exp
         req.body && typeof req.body === 'object' && typeof req.body.method === 'string'
           ? req.body.method
           : undefined;
-      const parts = req.body?.params?.message?.parts;
-      const issueKeyHint = Array.isArray(parts)
-        ? extractJiraInvocation(parts).issueKey
+      const message = req.body?.params?.message;
+      const invocation = Array.isArray(message?.parts)
+        ? extractJiraInvocation(message.parts)
         : undefined;
+      const isMessage =
+        (method === 'SendMessage' || method === 'SendStreamingMessage') && Boolean(message);
+      // A new chat about a ticket gets an ID that names the ticket, so later messages find it again.
+      if (isMessage && !message.contextId && !message.taskId) {
+        const contextId = contextIdForIssue(invocation?.issueId);
+        if (contextId) message.contextId = contextId;
+      }
+      const issueKeyHint = invocation?.issueKey ?? issueIdFromContext(message?.contextId);
       if (method === 'SendStreamingMessage' || method === 'SubscribeToTask') {
         res.setHeader('X-Accel-Buffering', 'no');
       }
-      runWithRequestScope({ forge, jsonRpcMethod: method, issueKeyHint }, () => {
+      const scope: ActiveRequestScope = { forge, jsonRpcMethod: method, issueKeyHint };
+      await runWithRequestScope(scope, async () => {
+        // After a restart, or once a task is finished, a reply starts a new task in the same chat.
+        // Passing the old task ID on would only give the user an error.
+        if (isMessage && typeof message.taskId === 'string' && message.contextId) {
+          const context = new ServerCallContext({ tenant: forge.installationId });
+          if (!(await taskStore.isOpen(message.taskId, context))) {
+            delete message.taskId;
+            scope.taskWasLost = true;
+          }
+        }
         next();
       });
     },

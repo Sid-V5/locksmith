@@ -323,7 +323,8 @@ describe('LockSmith A2A 1.0 JSON-RPC + SSE Server', () => {
     expect(lastResult.statusUpdate?.status.state).toBe('TASK_STATE_INPUT_REQUIRED');
     const gateText = lastResult.statusUpdate?.status.message?.parts?.[0]?.text ?? '';
     expect(gateText).toContain('Reply with **A**, **B**, or **C**');
-    expect(gateText).toContain('#### DDL Lock and Rolling-Deploy Findings');
+    expect(gateText).toContain('#### What it found');
+    expect(gateText).not.toMatch(/^\|/m);
     expect(gateText).not.toMatch(/<\/?(?:details|summary)\b/i);
     expect(gateText).not.toContain('\\(');
 
@@ -765,7 +766,7 @@ describe('LockSmith A2A 1.0 JSON-RPC + SSE Server', () => {
       }
     ).statusUpdate?.status;
     expect(blockedStatus?.state).toBe('TASK_STATE_INPUT_REQUIRED');
-    expect(blockedStatus?.message?.parts?.[0]?.text).toContain('Option A Blocked');
+    expect(blockedStatus?.message?.parts?.[0]?.text).toContain('Option A is disabled');
     expect(jiraState.createdIssues.length).toBe(beforeCount);
 
     // 3. Same-site user denied access to SCRUM-42 (403) MUST NOT read another user's cached task

@@ -1,4 +1,5 @@
-import type { AuditReport, Finding } from './types.js';
+import { hasUnreadableSql, hidesTables } from './cascade.js';
+import type { AuditReport, Finding, LockLevel, NodeTone, Severity, Verdict } from './types.js';
 
 function safeInlineCode(value: string): string {
   const singleLine = value.replace(/\r?\n/g, ' ');
@@ -59,6 +60,11 @@ export function renderAuditMarkdown(report: AuditReport, issueKey?: string): str
   const header = issueKey
     ? `### LockSmith PostgreSQL ${report.pgVersion} DDL Audit (${sanitizeMarkdownText(issueKey)})`
     : `### LockSmith PostgreSQL ${report.pgVersion} DDL Audit`;
+  const hidden = hidesTables(report.findings);
+  const unreadable = hasUnreadableSql(report.findings);
+  const count = (n: number, unknown: boolean) => (unknown && n === 0 ? "can't tell" : `${n}`);
+  const lock = (level: LockLevel, tone: NodeTone) =>
+    safeInlineCode(tone === 'neutral' ? 'UNKNOWN' : level);
 
   const lines: string[] = [
     header,
@@ -67,8 +73,10 @@ export function renderAuditMarkdown(report: AuditReport, issueKey?: string): str
     '',
     `- Statements parsed: **${report.statementCount}**`,
     `- Critical / High findings: **${report.metrics.criticalCount} critical**, **${report.metrics.highCount} high**, **${report.metrics.mediumCount} medium**`,
-    `- Lock blast radius: **${report.metrics.tablesDirectlyLocked} direct table(s)**, **${report.metrics.tablesCascaded} FK-cascaded table(s)**`,
-    `- Full-table rewrites: **${report.metrics.tableRewrites}** | Rolling-deploy breaks: **${report.metrics.rollingDeployBreaks}**`,
+    hidden && report.metrics.tablesDirectlyLocked === 0
+      ? "- Lock blast radius: **can't tell**"
+      : `- Lock blast radius: ${hidden ? 'at least ' : ''}**${report.metrics.tablesDirectlyLocked} direct table(s)**, **${report.metrics.tablesCascaded} FK-cascaded table(s)**`,
+    `- Full-table rewrites: **${count(report.metrics.tableRewrites, unreadable)}** | Rolling-deploy breaks: **${count(report.metrics.rollingDeployBreaks, unreadable)}**`,
   ];
 
   if (report.failClosed) {
@@ -104,20 +112,20 @@ export function renderAuditMarkdown(report: AuditReport, issueKey?: string): str
 
   if (report.cascadeGraph.nodes.length > 0) {
     lines.push(
-      `#### Foreign-Key Lock Cascade Graph (${report.cascadeGraph.directlyLockedTables.length} direct, ${report.cascadeGraph.cascadedTables.length} cascaded)`,
+      `#### Foreign-Key Lock Cascade Graph (${count(report.cascadeGraph.directlyLockedTables.length, hidden)} direct, ${count(report.cascadeGraph.cascadedTables.length, hidden)} cascaded)`,
       '',
       '| Table | Role | Before Rewrite | After Expand-Contract | Cascade Detail |',
       '| --- | --- | --- | --- | --- |',
     );
     for (const node of report.cascadeGraph.nodes) {
       lines.push(
-        `| ${safeInlineCode(node.table)} | ${node.role} | ${safeInlineCode(node.beforeLock)} | ${safeInlineCode(node.afterLock)} | ${escapeTableCell(node.cascadeReason)} |`,
+        `| ${safeInlineCode(node.table)} | ${node.role} | ${lock(node.beforeLock, node.beforeTone)} | ${lock(node.afterLock, node.afterTone)} | ${escapeTableCell(node.cascadeReason)} |`,
       );
     }
     if (report.cascadeGraph.edges.length > 0) {
       lines.push('', '**Foreign-Key Edges:**');
       for (const edge of report.cascadeGraph.edges) {
-        const tag = edge.cascadesLock ? '[CASCADES LOCK]' : '[OK]';
+        const tag = edge.cascadesLock ? '[CASCADES LOCK]' : hidden ? '[UNKNOWN]' : '[OK]';
         lines.push(
           `- ${tag} ${safeInlineCode(`${edge.fromTable}.${edge.fromColumn}`)} -> ${safeInlineCode(`${edge.toTable}.${edge.toColumn}`)}: ${sanitizeMarkdownText(edge.reason)}`,
         );
@@ -129,50 +137,340 @@ export function renderAuditMarkdown(report: AuditReport, issueKey?: string): str
   return lines.join('\n').trim();
 }
 
-export function renderDecisionGateMarkdown(report: AuditReport, issueKey?: string): string {
-  const base = renderAuditMarkdown(report, issueKey);
-  const canAutoRewrite = report.plan.applicable && !report.failClosed;
+const VERDICT_HEADLINE: Record<Verdict, string> = {
+  BLOCK: "BLOCK: don't run this yet",
+  WARN: 'WARN: check this before you run it',
+  SAFE: 'SAFE: no blocking locks found',
+};
 
-  const gate: string[] = canAutoRewrite
-    ? [
-        '',
-        '---',
-        '### Human-in-the-Loop Decision Required',
-        '',
-        'LockSmith paused before applying changes because this migration triggers blocking PostgreSQL locks or rolling-deploy breakage. Reply with **A**, **B**, or **C**:',
-        '',
-        '- **A** - Synthesize 3-phase zero-downtime Expand-Contract SQL (`01_expand.sql`, `02_backfill_batched.sql`, `03_contract.sql`) and create 3 sequenced Jira sub-tasks.',
-        "- **B** - Wrap the migration with `SET lock_timeout = '2s'; SET statement_timeout = '30s';` maintenance guardrails.",
-        '- **C** - Log an accountable DBA maintenance-window waiver on this ticket.',
-      ]
+const SEVERITY_ORDER: Severity[] = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'SAFE'];
+const MAX_CHAT_FINDINGS = 10;
+
+function countLabel(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? '' : 's'}`;
+}
+
+function describeImpact(f: Finding): string {
+  if (f.requiresManualDbaReview) return ' Needs a person to review it.';
+  if (!f.tableName || !f.blockedOperations.writes || /\bblock(s|ing)\b/i.test(f.title)) return '';
+  const held = f.blockedOperations.reads ? 'reads or writes' : 'writes';
+  return ` No ${held} on ${safeInlineCode(f.tableName)} while it runs.`;
+}
+
+/**
+ * Short report for the chat panel, which is too narrow to show a table.
+ * The LockSmith panel on the work item has the full detail for every line.
+ */
+export function renderChatReport(
+  report: AuditReport,
+  issueKey?: string,
+  options: { notChecked?: string[] } = {},
+): string {
+  const { criticalCount, highCount, mediumCount } = report.metrics;
+  const counts = [
+    criticalCount > 0 ? `**${countLabel(criticalCount, 'critical problem')}**` : '',
+    highCount > 0 ? `**${highCount} high**` : '',
+    mediumCount > 0 ? `**${mediumCount} medium**` : '',
+  ].filter(Boolean);
+  const where = issueKey ? ` in **${sanitizeMarkdownText(issueKey)}**` : '';
+
+  const lines: string[] = [
+    `### ${VERDICT_HEADLINE[report.verdict]}`,
+    '',
+    `LockSmith checked ${countLabel(report.statementCount, 'statement')}${where} against PostgreSQL ${report.pgVersion}. Found: ${counts.length > 0 ? counts.join(', ') : 'nothing serious'}.`,
+  ];
+
+  if (report.failClosed) {
+    lines.push('', "**A person needs to review this one.** LockSmith won't write a safer version for it.");
+  }
+
+  const notChecked = options.notChecked ?? [];
+  if (notChecked.length > 0) {
+    lines.push(
+      '',
+      `**Not checked:** ${notChecked.map(fileNote).join(', ')}. This report doesn't cover ${notChecked.length === 1 ? 'that file' : 'those files'}.`,
+    );
+  }
+
+  if (report.findings.length > 0) {
+    const shown = new Set(
+      [...report.findings]
+        .sort((a, b) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity))
+        .slice(0, MAX_CHAT_FINDINGS),
+    );
+    lines.push('', '#### What it found', '');
+    for (const f of report.findings.filter((finding) => shown.has(finding))) {
+      const place = f.ruleCode === 'PG_MISSING_LOCK_TIMEOUT' ? 'Whole file' : `Line ${f.lineStart}`;
+      lines.push(
+        `- **${place}, ${f.severity.toLowerCase()}:** ${sanitizeMarkdownText(f.title)}.${describeImpact(f)}`,
+      );
+    }
+    if (report.findings.length > shown.size) {
+      lines.push(`- ${report.findings.length - shown.size} more in the LockSmith panel.`);
+    }
+  }
+
+  const { cascadedTables, edges } = report.cascadeGraph;
+  if (cascadedTables.length > 0) {
+    lines.push('', `#### ${countLabel(cascadedTables.length, 'linked table')} would wait too`, '');
+    for (const table of cascadedTables) {
+      const edge =
+        edges.find((e) => e.cascadesLock && e.fromTable === table) ??
+        edges.find((e) => e.cascadesLock && e.toTable === table);
+      const other = edge && (edge.fromTable === table ? edge.toTable : edge.fromTable);
+      lines.push(`- ${safeInlineCode(table)}${other ? `, linked to ${safeInlineCode(other)}` : ''}`);
+    }
+  }
+
+  return lines.join('\n').trim();
+}
+
+/** The choices offered at the approval gate. Option A is left out when it can't be done safely. */
+export function decisionOptionLines(canAutoRewrite: boolean): string[] {
+  return [
+    ...(canAutoRewrite
+      ? ['- **A:** Write a safer version in three phases and add it here as three sub-tasks.']
+      : []),
+    '- **B:** Keep this SQL and add time limits: 2 seconds to get a lock, 30 seconds to run.',
+    '- **C:** Log a risk waiver on this ticket for a planned maintenance window.',
+  ];
+}
+
+/** Shows "big.sql (>256KB limit)" with the name as code and the reason as text. */
+function fileNote(note: string): string {
+  const [, name, reason] = /^(.*?)(?: \(([^()]*)\))?$/.exec(note) ?? [];
+  return `${safeInlineCode(name || note)}${reason ? ` (${sanitizeMarkdownText(reason)})` : ''}`;
+}
+
+/** Joins ticket numbers for a sentence: "**PLAT-1**, **PLAT-2** and **PLAT-3**". */
+function ticketList(subtasks: { key: string }[]): string {
+  const keys = subtasks.map((s) => `**${sanitizeMarkdownText(s.key)}**`);
+  return keys.length < 2 ? keys.join('') : `${keys.slice(0, -1).join(', ')} and ${keys[keys.length - 1]}`;
+}
+
+function replyWith(canAutoRewrite: boolean): string[] {
+  return canAutoRewrite
+    ? ['Nothing has been changed. Reply with **A**, **B**, or **C**:']
     : [
-        '',
-        '---',
-        '### Human-in-the-Loop Decision Required (Manual DBA Review)',
-        '',
-        'Automated 3-phase Expand-Contract rewriting (**Option A**) is **disabled** because this migration contains fail-closed dynamic, syntactically invalid, or non-rewritable DDL.',
+        'Option A is **disabled** until a person has reviewed the SQL. Nothing has been changed.',
         '',
         'Reply with **B** or **C**:',
-        "- **B** - Wrap the migration with `SET lock_timeout = '2s'; SET statement_timeout = '30s';` maintenance guardrails (for DBA-supervised maintenance window execution).",
-        '- **C** - Log an accountable DBA maintenance-window waiver on this ticket.',
       ];
+}
 
-  return `${base}\n${gate.join('\n')}`;
+export function renderDecisionGateMarkdown(
+  report: AuditReport,
+  issueKey?: string,
+  options: { existingSubtasks?: { key: string }[]; sqlChanged?: boolean; notChecked?: string[] } = {},
+): string {
+  const canAutoRewrite = report.plan.applicable && !report.failClosed;
+  const existing = canAutoRewrite ? (options.existingSubtasks ?? []) : [];
+
+  return [
+    ...(options.sqlChanged
+      ? ['The SQL on this ticket has changed since my last report, so please look at this one first.', '']
+      : []),
+    renderChatReport(report, issueKey, { notChecked: options.notChecked }),
+    '',
+    '---',
+    '',
+    '### Your call',
+    '',
+    ...(existing.length > 0
+      ? [`The safer version is already on this ticket, in ${ticketList(existing)}. Picking A again won't add it twice.`, '']
+      : []),
+    ...replyWith(canAutoRewrite),
+    '',
+    ...decisionOptionLines(canAutoRewrite),
+    '',
+    'For the full detail on each line, open **LockSmith DDL Audit** from the apps icon on this ticket.',
+  ].join('\n');
+}
+
+/** Sent when a reply is not a clear choice. Nothing runs until there is one. */
+export function renderChoiceNeededMarkdown(report: AuditReport): string {
+  const canAutoRewrite = report.plan.applicable && !report.failClosed;
+  const example = report.findings.find((f) => f.ruleCode !== 'PG_MISSING_LOCK_TIMEOUT');
+  return [
+    '### I need a clear choice',
+    '',
+    ...replyWith(canAutoRewrite),
+    '',
+    ...decisionOptionLines(canAutoRewrite),
+    '',
+    ...(example
+      ? [`You can also ask about a problem, for example **why is line ${example.lineStart} ${example.severity.toLowerCase()}?**`, '']
+      : []),
+    'If you changed the SQL on the ticket, reply **check again**.',
+  ].join('\n');
+}
+
+/** Answers a question about the report with what the engine already knows. No model is involved. */
+export function renderExplanationMarkdown(
+  report: AuditReport,
+  about: { lines: number[]; findingIds: string[] },
+  options: { waiting?: boolean } = {},
+): string {
+  const named = about.lines.length > 0 || about.findingIds.length > 0;
+  const found = report.findings.filter(
+    (f) =>
+      !named ||
+      about.findingIds.includes(f.id) ||
+      about.lines.some((line) => line >= f.lineStart && line <= Math.max(f.lineEnd, f.lineStart)),
+  );
+  const shown = found.slice(0, MAX_CHAT_FINDINGS);
+  const place = (f: Finding) =>
+    f.ruleCode === 'PG_MISSING_LOCK_TIMEOUT' ? 'Whole file' : `Line ${f.lineStart}`;
+
+  const answer: string[] = [];
+  if (shown.length === 0) {
+    const withProblems = [...new Set(report.findings.map((f) => f.lineStart))].sort((x, y) => x - y);
+    answer.push(
+      "### I didn't find a problem there",
+      '',
+      withProblems.length > 0
+        ? `The problems are on ${withProblems.length === 1 ? 'line' : 'lines'} ${listNumbers(withProblems)}.`
+        : 'I found no problems in this SQL.',
+    );
+  }
+  for (const f of shown) {
+    answer.push(
+      ...(answer.length > 0 ? [''] : []),
+      `### ${place(f)}: ${sanitizeMarkdownText(f.title)}`,
+      '',
+      ...(named && f.sqlSnippet ? [safeCodeFence(f.sqlSnippet, 'sql'), ''] : []),
+      `**Why it's ${f.severity.toLowerCase()}:** ${sanitizeMarkdownText(f.explanation)}`,
+      '',
+      `**The safer way:** ${sanitizeMarkdownText(f.recommendation)}`,
+    );
+  }
+  if (found.length > shown.length) {
+    answer.push('', `${found.length - shown.length} more in the LockSmith panel.`);
+  }
+
+  const canAutoRewrite = report.plan.applicable && !report.failClosed;
+  answer.push(
+    '',
+    '---',
+    '',
+    options.waiting
+      ? `Nothing has been changed. Reply with ${canAutoRewrite ? '**A**, **B**, or **C**' : '**B** or **C**'}, or ask about another line.`
+      : 'If the SQL changes, reply **check again**.',
+  );
+  return answer.join('\n');
+}
+
+function listNumbers(numbers: number[]): string {
+  return numbers.length < 2
+    ? numbers.join('')
+    : `${numbers.slice(0, -1).join(', ')} and ${numbers[numbers.length - 1]}`;
+}
+
+export function renderWhichTicketMarkdown(options: { lostEarlierSql?: boolean } = {}): string {
+  return [
+    '### Which ticket should I check?',
+    '',
+    options.lostEarlierSql
+      ? "This chat isn't linked to a ticket, and I no longer have the SQL from earlier. Reply with one of these:"
+      : "This chat isn't linked to a ticket, so I can't see any SQL yet. Reply with one of these:",
+    '',
+    '- The ticket number, for example `PLAT-123`.',
+    '- Your PostgreSQL migration, pasted here.',
+    '- **sample**, to see a check of the built-in example.',
+  ].join('\n');
+}
+
+export function renderCannotOpenMarkdown(ticket: string): string {
+  const name = ticket.includes('-') ? safeInlineCode(ticket) : 'that ticket';
+  return [
+    `### I can't open ${name}`,
+    '',
+    "Check the number, and that you're allowed to see the ticket. Then send the number again, or paste the SQL here.",
+  ].join('\n');
+}
+
+export function renderCannotReadLinkMarkdown(urls: string[]): string {
+  return [
+    `### I couldn't read ${urls.length === 1 ? 'that file' : 'those files'}`,
+    '',
+    ...urls.map((url) => `- ${safeInlineCode(url)}`),
+    '',
+    'It has to be a `.sql` file in a public GitHub repository, up to 256 KB. Send the link again, or paste the SQL here.',
+  ].join('\n');
+}
+
+export function renderNoSqlMarkdown(issueKey: string, skipped: string[] = []): string {
+  return [
+    `### I didn't find any SQL in ${sanitizeMarkdownText(issueKey)}`,
+    '',
+    'I looked at the description, the last five comments and attached `.sql` files. Reply with one of these:',
+    '',
+    '- **check again**, after you add the SQL to the ticket or attach a `.sql` file (up to 256 KB).',
+    '- Your PostgreSQL migration, pasted here.',
+    '- A public `raw.githubusercontent.com` link to a `.sql` file.',
+    '- **sample**, to see a check of the built-in example.',
+    ...(skipped.length > 0 ? ['', `**Not read:** ${skipped.map(fileNote).join(', ')}`] : []),
+  ].join('\n');
+}
+
+/** Answers a message in a chat whose check is finished, such as "thanks". */
+export function renderLastResultMarkdown(last: {
+  issueKey: string;
+  decision?: string;
+  createdSubtasks: { key: string }[];
+}): string {
+  const result =
+    last.decision === 'A'
+      ? last.createdSubtasks.length > 0
+        ? `You picked A. The safer version is in ${ticketList(last.createdSubtasks)}.`
+        : 'You picked A. The three SQL files are in my message above.'
+      : last.decision === 'B'
+        ? 'You picked B. The SQL with time limits is in a comment on the ticket.'
+        : last.decision === 'C'
+          ? 'You picked C. The waiver is in a comment on the ticket.'
+          : 'I found no blocking locks in its SQL.';
+  return [
+    last.issueKey ? `### ${sanitizeMarkdownText(last.issueKey)} is done` : '### This check is done',
+    '',
+    result,
+    '',
+    'If the SQL changes, reply **check again**. To read about each problem, open **LockSmith DDL Audit** from the apps icon on the ticket.',
+  ].join('\n');
 }
 
 export function renderPhasePlanMarkdown(
   report: AuditReport,
   createdSubtasks: { key: string; summary: string }[] = [],
+  options: { alreadyThere?: boolean } = {},
 ): string {
+  // The SQL is already in the sub-tasks, so the chat only needs the order to run them in.
+  if (createdSubtasks.length === report.plan.phases.length) {
+    return [
+      options.alreadyThere
+        ? '### The three sub-tasks are already on this ticket'
+        : '### Done: three sub-tasks added',
+      '',
+      ...createdSubtasks.map(
+        (st) => `- **${sanitizeMarkdownText(st.key)}**: ${sanitizeMarkdownText(st.summary)}`,
+      ),
+      '',
+      'The SQL is in each sub-task. Run them in this order:',
+      '',
+      '1. `01_expand.sql` before you deploy the new app version.',
+      '2. `02_backfill_batched.sql` after that deploy, until no rows are left.',
+      '3. `03_contract.sql` once no old app version is running.',
+    ].join('\n');
+  }
+
   const lines: string[] = [
-    '### Option A Complete: 3-Phase Zero-Downtime Expand-Contract Plan',
+    '### Option A: 3-phase Expand-Contract plan',
     '',
     sanitizeMarkdownText(report.plan.summary),
     '',
   ];
 
   if (createdSubtasks.length > 0) {
-    lines.push('**Sequenced Jira Sub-Tasks Created:**');
+    lines.push('**Jira sub-tasks created:**');
     for (const st of createdSubtasks) {
       lines.push(`- **${sanitizeMarkdownText(st.key)}**: ${sanitizeMarkdownText(st.summary)}`);
     }

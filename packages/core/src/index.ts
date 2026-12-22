@@ -1,19 +1,32 @@
 export { analyzeMigration, blockedOpsForLock, higherLock } from './analyzer.js';
-export { buildCascadeGraph } from './cascade.js';
+export { buildCascadeGraph, hasUnreadableSql, hidesTables } from './cascade.js';
 export {
+  asksAboutReport,
+  asksForAnotherCheck,
   extractSafeGithubRawSqlUrls,
   extractSqlFromText,
   extractTextFromAdf,
+  isLockSmithComment,
   parseHumanDecision,
+  plainTextFromMarkdown,
   type ExtractedSqlInput,
   type HumanDecision,
 } from './extract.js';
 export {
+  decisionOptionLines,
   renderAuditMarkdown,
+  renderCannotOpenMarkdown,
+  renderCannotReadLinkMarkdown,
+  renderChatReport,
+  renderChoiceNeededMarkdown,
   renderDecisionGateMarkdown,
+  renderExplanationMarkdown,
+  renderLastResultMarkdown,
+  renderNoSqlMarkdown,
   renderOptionBMarkdown,
   renderOptionCMarkdown,
   renderPhasePlanMarkdown,
+  renderWhichTicketMarkdown,
 } from './markdown.js';
 export { synthesizeExpandContractPlan } from './rewriter.js';
 export {

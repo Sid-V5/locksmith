@@ -1,4 +1,4 @@
-import type { ListTasksRequest, ListTasksResponse, Task } from '@a2a-js/sdk';
+import { TaskState, type ListTasksRequest, type ListTasksResponse, type Task } from '@a2a-js/sdk';
 import type { ServerCallContext } from '@a2a-js/sdk/server';
 import { analyzeMigration, type PgVersion } from '@locksmith/core';
 import { createJiraClient, type PersistedIssueState } from './jira-client.js';
@@ -10,6 +10,13 @@ export interface LockSmithTaskStoreOptions {
 }
 
 const DEFAULT_MAX_CACHED_TASKS = 500;
+
+const FINISHED = new Set<TaskState>([
+  TaskState.TASK_STATE_COMPLETED,
+  TaskState.TASK_STATE_CANCELED,
+  TaskState.TASK_STATE_FAILED,
+  TaskState.TASK_STATE_REJECTED,
+]);
 
 function normalizePgVersion(v: unknown): PgVersion {
   return v === 14 || v === 15 || v === 16 || v === 17 ? v : 16;
@@ -113,6 +120,23 @@ export class LockSmithTaskStore {
     return this.stateByTenantTask.get(`${tenantId}:${taskId}`);
   }
 
+  /** True when a reply can still go to this task: it is known here and not finished. */
+  async isOpen(taskId: string, context: ServerCallContext): Promise<boolean> {
+    const task =
+      this.tenantBucket(this.resolveTenant(context)).get(taskId) ??
+      (await this.load(taskId, context));
+    return task !== undefined && !FINISHED.has(task.status?.state ?? TaskState.TASK_STATE_UNSPECIFIED);
+  }
+
+  /** The newest result in this chat. A chat can hold several tasks, one after the other. */
+  findStateByContext(tenantId: string, contextId: string): PersistedIssueState | undefined {
+    let newest: PersistedIssueState | undefined;
+    for (const [key, state] of this.stateByTenantTask) {
+      if (key.startsWith(`${tenantId}:`) && state.contextId === contextId) newest = state;
+    }
+    return newest;
+  }
+
   async save(task: Task, context: ServerCallContext): Promise<void> {
     const tenantId = this.resolveTenant(context);
     const bucket = this.tenantBucket(tenantId);
@@ -169,14 +193,12 @@ export class LockSmithTaskStore {
     if (!scope?.forge) return undefined;
 
     const jira = createJiraClient(scope.forge, this.fetchImpl);
-    let issueKey = this.issueKeyByTenantTask.get(compositeKey) ?? scope.issueKeyHint ?? null;
-
-    if (!issueKey) {
-      issueKey = await jira.findIssueKeyByTaskId(taskId);
+    const known = this.issueKeyByTenantTask.get(compositeKey) ?? scope.issueKeyHint;
+    let rawPersisted = known ? await jira.loadIssueState(known) : null;
+    if (rawPersisted?.taskId !== taskId) {
+      const found = await jira.findIssueKeyByTaskId(taskId);
+      rawPersisted = found ? await jira.loadIssueState(found) : null;
     }
-    if (!issueKey) return undefined;
-
-    const rawPersisted = await jira.loadIssueState(issueKey);
     if (!rawPersisted || rawPersisted.taskId !== taskId) return undefined;
     // Enforce strict tenant isolation even on restored properties
     if (rawPersisted.tenantId && rawPersisted.tenantId !== tenantId) return undefined;
